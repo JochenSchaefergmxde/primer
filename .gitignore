@@ -43,3 +43,5 @@ scratch/
 test_report.html
 test_overview.html
 alvidaa_repo/
+run_launcher.py
+server_launcher.py
