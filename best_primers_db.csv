@@ -755,3 +755,5 @@ Lichtheimia corymbifera (Mucormycosis),Lichtheimia_corymbifera_18S_Lich1,ATTCAGG
 Rhizomucor pusillus (Mucormycosis),Rhizomucor_pusillus_18S_Rhp1,TGAACTGTACGGTGAGACGC,ACCTCAGTCTCAACGGTCGA,Tier 3,18S_rRNA,165,Kasai et al. 2008 (PMID: 18832128)
 Exophiala dermatitidis (Black yeast),Exophiala_dermatitidis_ITS_spec,TGTGCCTCTTTTCTGGTCTG,CCAAGCACATACTTACTCGG,Tier 3,ITS2,225,Gerrits van den Ende et al. 1999
 Cladophialophora bantiana (Cerebral phaeohyphomycosis),Cladophialophora_bantiana_ITS2_spec,CGGTGTTCGGTTGGTTGGTG,TGCTCTGCCGTCACTGTCCA,Tier 3,ITS2,195,Abliz et al. 2004
+Babesia bigemina,Babesia_bigemina_sbp4_Sbp4a_F_R,CAACAACTCAACGCAGTCAGG,GCGCTAGTACGCGGAACAC,Tier 1,sbp4,878,Pathogens 2023 12(3):495 (MDPI)
+Babesia bigemina,Babesia_bigemina_sbp4_CDS_F_R,TTTGACAACGTCATCGAGGTGA,TCACTGGTGCTCCTCACCCTC,Tier 1,sbp4,0,Pathogens 2023 12(3):495 (MDPI; without 5' CACC overhang)
