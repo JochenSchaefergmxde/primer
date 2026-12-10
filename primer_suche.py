@@ -1398,6 +1398,7 @@ def run_local_blast_verification(validations, output_dir, prefix, blast_db="/mnt
                 validations[idx]['genus_confirmed'] = genus_confirmed
                 validations[idx]['confirm_level'] = confirm_level
                 validations[idx]['genus'] = genus
+                validations[idx]['local_blast_query_seq'] = seq if genus_confirmed else ""
 
                 icon = "🎯" if genus_confirmed else "[OK]"
                 print(f"  {icon} [{org}] Lokaler nt-Treffer: {clean_title[:60]} ({hit['pident']}% Id, E={hit['evalue']}) -> {confirm_level}")
@@ -1407,6 +1408,7 @@ def run_local_blast_verification(validations, output_dir, prefix, blast_db="/mnt
                 validations[idx]['genus_confirmed'] = False
                 validations[idx]['confirm_level'] = "Nicht bestaetigt"
                 validations[idx]['genus'] = classify_primer_taxa(org, "")[0]
+                validations[idx]['local_blast_query_seq'] = ""
 
         dl_dir = r"C:\Users\internet\Downloads"
         try:
@@ -1563,6 +1565,11 @@ def run_dark_matter_discovery(unassigned_reads, output_dir, prefix, blast_db="/m
                                 cat_badge = "badge-tier1"
 
                             seq_info = contig_dict.get(qid, ("", 1))
+                            first_tok = org_name.split()[0].lower() if org_name else ""
+                            is_valid_genus = bool(org_match) and first_tok not in {
+                                'uncultured', 'unidentified', 'environmental', 'predicted',
+                                'synthetic', 'cloning', 'expression', 'unknown'
+                            }
                             disc = {
                                 'contig_id': qid,
                                 'category': cat,
@@ -1576,7 +1583,9 @@ def run_dark_matter_discovery(unassigned_reads, output_dir, prefix, blast_db="/m
                                 'bitscore': bitscore,
                                 'contig_len': len(seq_info[0]),
                                 'read_support': seq_info[1],
-                                'contig_seq': seq_info[0]
+                                'contig_seq': seq_info[0],
+                                'genus_confirmed': is_valid_genus,
+                                'local_blast_query_seq': seq_info[0] if is_valid_genus else ''
                             }
                             discoveries.append(disc)
                             print(f"  [✨] ENTDECKUNG [{cat}]: {org_name} -> {clean_title[:55]} ({pident}% Id, E={evalue})")
@@ -1780,6 +1789,7 @@ def aggregate_clinical_findings(primer_stats, validations=None, dark_matter_disc
             'confirm_level': v_info.get('confirm_level', 'Nicht bestaetigt'),
             'blast_genus': v_info.get('genus', classify_primer_taxa(org, "")[0]),
             'blast_raw': v_info.get('local_blast_raw', {}),
+            'local_blast_query_seq': v_info.get('local_blast_query_seq', '') if v_info.get('genus_confirmed', False) else '',
             'rep_seq': v_info.get('rep_seq', ''),
             'contig_seq': v_info.get('contig_seq', '')
         })
@@ -2072,6 +2082,7 @@ def run_primer_search(fastq_path, primers, output_dir, max_mismatches=1, max_rea
     extracted_counts = Counter()
     extracted_seqs = {}       # filename -> representative amplicon sequence
     extracted_pair_seqs = {}  # pair_id -> representative amplicon sequence
+    extracted_file_orgs = {}  # filename -> organism name
     candidate_reads_by_org = defaultdict(list)
 
     chunk_size = 20000
@@ -2118,6 +2129,8 @@ def run_primer_search(fastq_path, primers, output_dir, max_mismatches=1, max_rea
                     extracted_seqs[fname] = amp_seq
                 if amp_seq and p_id and p_id not in extracted_pair_seqs:
                     extracted_pair_seqs[p_id] = amp_seq
+                if p_id and p_id in primer_stats and fname not in extracted_file_orgs:
+                    extracted_file_orgs[fname] = primer_stats[p_id]['Organism']
 
             for org_name, hit_type, read_str, p_id in c_candidates:
                 if len(candidate_reads_by_org[org_name]) < 300:
@@ -2162,6 +2175,7 @@ def run_primer_search(fastq_path, primers, output_dir, max_mismatches=1, max_rea
         'extracted_counts': extracted_counts,
         'extracted_seqs': extracted_seqs,
         'extracted_pair_seqs': extracted_pair_seqs,
+        'extracted_file_orgs': extracted_file_orgs,
         'candidate_reads_by_org': dict(candidate_reads_by_org),
         'unassigned_reads': unassigned_reads if 'unassigned_reads' in locals() else [],
         'output_dir': output_dir,
@@ -2205,6 +2219,10 @@ def merge_search_results(res1, res2):
     merged_pair_seqs = dict(res1.get('extracted_pair_seqs', {}))
     merged_pair_seqs.update(res2.get('extracted_pair_seqs', {}))
     merged['extracted_pair_seqs'] = merged_pair_seqs
+
+    merged_file_orgs = dict(res1.get('extracted_file_orgs', {}))
+    merged_file_orgs.update(res2.get('extracted_file_orgs', {}))
+    merged['extracted_file_orgs'] = merged_file_orgs
 
     merged_candidates = defaultdict(list)
     for org, rlist in res1.get('candidate_reads_by_org', {}).items():
@@ -2364,8 +2382,8 @@ def generate_ai_medical_report_html(fastq_name, sample_prefix, total_reads, clin
                     KI-gestützter diagnostischer Befundbericht &bull; Kriterien der <strong>Selbsthilfe Gruppe Borreliose Hannover</strong>
                 </div>
             </div>
-            <button onclick="window.print()" class="btn-blast" style="background:#8b5cf6; font-size:13px; padding:8px 18px; cursor:pointer; font-weight:600; display:flex; align-items:center; gap:6px;">
-                🖨️ Bericht drucken / als PDF speichern
+            <button type="button" onclick="printDashboardA4('current')" class="btn-blast no-print" style="background:#8b5cf6; font-size:13px; padding:8px 18px; cursor:pointer; font-weight:600; display:flex; align-items:center; gap:6px;">
+                🖨️ Bericht drucken / als PDF speichern (DIN A4)
             </button>
         </div>
 
@@ -2461,12 +2479,36 @@ def generate_html_dashboard(results, dashboard_path):
         )
         results['clinical_findings'] = clinical_findings
 
+    # BLAST Genus / Spezies Bestaetigte Erreger (nicht-Kontaminanten)
+    blast_confirmed_list = [c for c in clinical_findings if c.get('genus_confirmed', False) and not c.get('is_contaminant', False)]
+    blast_confirmed_count = len(blast_confirmed_list)
+
+    # Lookup-Map: Nur Sequenzen mit lokaler nt-BLAST Genus/Spezies-Bestaetigung fuer Web-BLAST freigeben
+    confirmed_blast_seq_by_org = {}
+    for c in blast_confirmed_list:
+        q_seq = c.get('local_blast_query_seq') or clean_blast_query(c.get('contig_seq'), fallback_seq=c.get('rep_seq', ''))
+        if q_seq:
+            confirmed_blast_seq_by_org[c['organism']] = q_seq
+
+    extracted_file_orgs = results.get('extracted_file_orgs', {})
+
+    def resolve_confirmed_seq_for_file(fname):
+        org_match = extracted_file_orgs.get(fname, '')
+        if org_match and org_match in confirmed_blast_seq_by_org:
+            return confirmed_blast_seq_by_org[org_match]
+        fname_l = fname.lower()
+        for c_org, c_qseq in confirmed_blast_seq_by_org.items():
+            clean_c_org = re.sub(r'[^a-zA-Z0-9_-]', '_', c_org)[:30].lower()
+            if clean_c_org and clean_c_org in fname_l:
+                return c_qseq
+        return ''
+
     ai_report_html = generate_ai_medical_report_html(
         fastq_name=fastq_name,
         sample_prefix=sample_prefix,
         total_reads=total_reads,
         clinical_findings=clinical_findings,
-        blast_confirmed_matches=results.get('blast_confirmed_genus_matches', []),
+        blast_confirmed_matches=blast_confirmed_list,
         primer_stats=primer_stats,
         human_dna_pct=results.get('human_dna_pct', None)
     )
@@ -2475,10 +2517,6 @@ def generate_html_dashboard(results, dashboard_path):
     suspect_count = sum(1 for c in clinical_findings if c['status'] == 'suspect')
     low_count = sum(1 for c in clinical_findings if c['status'] == 'low')
     contam_count = sum(1 for c in clinical_findings if c['status'] == 'contaminant')
-
-    # BLAST Genus / Spezies Bestaetigte Erreger
-    blast_confirmed_list = [c for c in clinical_findings if c.get('genus_confirmed', False) and not c.get('is_contaminant', False)]
-    blast_confirmed_count = len(blast_confirmed_list)
 
     # 2. Dark Matter Discoveries
     dark_matter_discoveries = results.get('dark_matter_discoveries', [])
@@ -2542,15 +2580,15 @@ def generate_html_dashboard(results, dashboard_path):
                 mean_d = round(sum(pst['AmpliconDistances'])/len(pst['AmpliconDistances']), 1) if pst['AmpliconDistances'] else "-"
                 
                 blast_p_url = f"https://www.ncbi.nlm.nih.gov/tools/primer-blast/index.cgi?PRIMER_LEFT_INPUT={f_seq}&PRIMER_RIGHT_INPUT={r_seq}"
-                amp_s = extracted_pair_seqs.get(pid, "")
+                verified_seq = confirmed_blast_seq_by_org.get(org, "")
                 amp_btn = ""
-                if amp_s:
+                if verified_seq:
                     amp_btn = f'''
                     <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                         <input type="hidden" name="PROGRAM" value="blastn">
                         <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
-                        <input type="hidden" name="QUERY" value="{amp_s}">
-                        <button type="submit" class="btn-blast" style="background:#0ea5e9; font-size:10px; padding:2px 6px;">Amplikon BLAST</button>
+                        <input type="hidden" name="QUERY" value="{verified_seq}">
+                        <button type="submit" class="btn-blast" style="background:#10b981; font-size:10px; padding:2px 6px;" title="Lokal im nt-BLAST (Genus) bestaetigte Sequenz ({len(verified_seq)} bp) an NCBI Web-BLAST senden">🎯 Web-BLAST</button>
                     </form>
                     '''
 
@@ -2563,7 +2601,7 @@ def generate_html_dashboard(results, dashboard_path):
                     <td style="padding:6px 10px;"><span class="badge badge-rev" style="font-size:11px;">{pst["ONLY_REVERSE"]}</span></td>
                     <td style="padding:6px 10px;">{mean_d} bp</td>
                     <td style="padding:6px 10px; font-family:monospace; font-size:10px; color:#94a3b8;">F: {f_seq[:18]}... | R: {r_seq[:18]}...</td>
-                    <td style="padding:6px 10px;">
+                    <td class="no-print-col" style="padding:6px 10px;">
                         {amp_btn}
                         <a href="{blast_p_url}" target="_blank" class="btn-blast-sm" style="font-size:10px;">Primer-BLAST</a>
                     </td>
@@ -2600,7 +2638,7 @@ def generate_html_dashboard(results, dashboard_path):
                 <div style="color:#cbd5e1; font-weight:600;">{c["minimap2_info"]}</div>
                 <div style="color:#94a3b8; font-size:11px; margin-top:2px;">{c["blast_info"][:55]}</div>
             </td>
-            <td>
+            <td class="no-print-col">
                 <button type="button" class="btn-blast" style="background:#334155; font-size:11px; padding:4px 8px;" onclick="toggleAccordion(\'{detail_id}\', this)">
                     Assays ({len(c["pairs"])}) &#x25BC;
                 </button>
@@ -2619,7 +2657,7 @@ def generate_html_dashboard(results, dashboard_path):
                             <th style="padding:6px 10px;">Nur REV</th>
                             <th style="padding:6px 10px;">Abstand</th>
                             <th style="padding:6px 10px;">Primer Sequenzen</th>
-                            <th style="padding:6px 10px;">Aktionen</th>
+                            <th class="no-print-col" style="padding:6px 10px;">Aktionen</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -2650,7 +2688,7 @@ def generate_html_dashboard(results, dashboard_path):
         bitscore = raw_b.get('bitscore', 0.0)
         align_len = raw_b.get('length', 0)
         
-        c_seq = c.get('contig_seq') or c.get('rep_seq', '')
+        c_seq = confirmed_blast_seq_by_org.get(org, '')
         c_btn = ""
         if c_seq:
             c_btn = f'''
@@ -2658,7 +2696,7 @@ def generate_html_dashboard(results, dashboard_path):
                 <input type="hidden" name="PROGRAM" value="blastn">
                 <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
                 <input type="hidden" name="QUERY" value="{c_seq}">
-                <button type="submit" class="btn-blast" style="background:#10b981; font-size:11px;" title="Gegen Web-NCBI BLASTN abgleichen">NCBI Web-BLAST</button>
+                <button type="submit" class="btn-blast" style="background:#10b981; font-size:11px;" title="Lokal im nt-BLAST (Genus) bestaetigte Sequenz ({len(c_seq)} bp) gegen Web-NCBI BLASTN abgleichen">NCBI Web-BLAST</button>
             </form>
             '''
 
@@ -2683,7 +2721,7 @@ def generate_html_dashboard(results, dashboard_path):
             <td><code>E={evalue}</code></td>
             <td><strong>{c["contig_len"]} bp</strong> (Aln: {align_len} bp)</td>
             <td><span class="badge badge-both">{c["total_reads"]:,} Reads</span></td>
-            <td>{c_btn}</td>
+            <td class="no-print-col">{c_btn}</td>
         </tr>
         '''
 
@@ -2709,23 +2747,21 @@ def generate_html_dashboard(results, dashboard_path):
             fwd_seq = stats['Forward']
             rev_seq = stats['Reverse']
             blast_primer_url = f"https://www.ncbi.nlm.nih.gov/tools/primer-blast/index.cgi?PRIMER_LEFT_INPUT={fwd_seq}&PRIMER_RIGHT_INPUT={rev_seq}"
-            blast_fwd_url = f"https://blast.ncbi.nlm.nih.gov/Blast.cgi?PROGRAM=blastn&PAGE_TYPE=BlastSearch&QUERY={fwd_seq}"
-            blast_rev_url = f"https://blast.ncbi.nlm.nih.gov/Blast.cgi?PROGRAM=blastn&PAGE_TYPE=BlastSearch&QUERY={rev_seq}"
 
-            amp_seq = extracted_pair_seqs.get(pair_id, "")
-            amp_blast_btn = ""
-            if amp_seq:
-                clean_amp = amp_seq.strip().upper()
+            verified_seq = confirmed_blast_seq_by_org.get(stats['Organism'], "")
+            if verified_seq:
                 amp_blast_btn = f'''
                 <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                     <input type="hidden" name="PROGRAM" value="blastn">
                     <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
-                    <input type="hidden" name="QUERY" value="{clean_amp}">
-                    <button type="submit" class="btn-blast" style="background:#0ea5e9;" title="Extrahierte Amplikon-Sequenz mit NCBI BLASTN pruefen">
-                        Amplikon
+                    <input type="hidden" name="QUERY" value="{verified_seq}">
+                    <button type="submit" class="btn-blast" style="background:#10b981;" title="Lokal im nt-BLAST (Genus) bestaetigte Sequenz ({len(verified_seq)} bp) an NCBI Web-BLAST senden">
+                        🎯 Web-BLAST
                     </button>
                 </form>
                 '''
+            else:
+                amp_blast_btn = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
 
             tier = stats.get('Tier', infer_tier(stats['Organism'], pair_id))
             tier_clean = '0' if '0' in tier else ('1' if '1' in tier else ('2' if '2' in tier else '3'))
@@ -2745,12 +2781,10 @@ def generate_html_dashboard(results, dashboard_path):
                 <td><span class="badge badge-fwd">{stats["ONLY_FORWARD"]}</span></td>
                 <td><span class="badge badge-rev">{stats["ONLY_REVERSE"]}</span></td>
                 <td>{mean_dist} bp</td>
-                <td>
+                <td class="no-print-col">
                     <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                         {amp_blast_btn}
-                        <a href="{blast_primer_url}" target="_blank" class="btn-blast" title="Primer-BLAST bei NCBI">Primer-BLAST</a>
-                        <a href="{blast_fwd_url}" target="_blank" class="btn-blast-sm" title="FWD BLAST">FWD</a>
-                        <a href="{blast_rev_url}" target="_blank" class="btn-blast-sm" title="REV BLAST">REV</a>
+                        <a href="{blast_primer_url}" target="_blank" class="btn-blast-sm" title="Primer-BLAST bei NCBI">Primer-BLAST</a>
                     </div>
                 </td>
             </tr>
@@ -2762,17 +2796,24 @@ def generate_html_dashboard(results, dashboard_path):
         seq = extracted_seqs.get(fname, "")
         clean_seq = seq.strip().upper()
         seq_len = len(clean_seq)
+        verified_seq = resolve_confirmed_seq_for_file(fname)
         
         if clean_seq:
             preview_seq = f"{clean_seq[:35]}...{clean_seq[-25:]}" if seq_len > 65 else clean_seq
-            blast_btn_html = f'''
-            <div style="display:flex; gap:6px; align-items:center;">
+            if verified_seq:
+                web_blast_part = f'''
                 <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                     <input type="hidden" name="PROGRAM" value="blastn">
                     <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
-                    <input type="hidden" name="QUERY" value="{clean_seq}">
-                    <button type="submit" class="btn-blast" title="Sequenz an NCBI BLASTN senden">BLAST Sequenz</button>
+                    <input type="hidden" name="QUERY" value="{verified_seq}">
+                    <button type="submit" class="btn-blast" style="background:#10b981;" title="Lokal im nt-BLAST (Genus) bestaetigte Sequenz ({len(verified_seq)} bp) an NCBI BLASTN senden">🎯 Web-BLAST</button>
                 </form>
+                '''
+            else:
+                web_blast_part = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
+            blast_btn_html = f'''
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                {web_blast_part}
                 <button type="button" class="btn-blast-sm" onclick="navigator.clipboard.writeText(\'{clean_seq}\'); this.innerText=\'Kopiert\'; setTimeout(() => this.innerText=\'Kopieren\', 2000);">Kopieren</button>
             </div>
             '''
@@ -2794,7 +2835,7 @@ def generate_html_dashboard(results, dashboard_path):
             <td><span class="badge badge-both">{count:,} Reads</span></td>
             <td><strong>{seq_len} bp</strong></td>
             <td style="max-width:350px;">{seq_cell_html}</td>
-            <td>{blast_btn_html}</td>
+            <td class="no-print-col">{blast_btn_html}</td>
         </tr>
         '''
 
@@ -2802,17 +2843,19 @@ def generate_html_dashboard(results, dashboard_path):
     denovo_rows_html = ""
     if dark_matter_discoveries:
         for d in dark_matter_discoveries:
-            c_seq = d.get('contig_seq', '')
-            c_btn = ""
+            is_valid_dm = d.get('genus_confirmed', bool(d.get('organism'))) and not is_likely_contaminant(d.get('organism', ''), d.get('title', ''))
+            c_seq = (d.get('local_blast_query_seq') or d.get('contig_seq', '')) if is_valid_dm else ''
             if c_seq:
                 c_btn = f'''
                 <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                     <input type="hidden" name="PROGRAM" value="blastn">
                     <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
                     <input type="hidden" name="QUERY" value="{c_seq}">
-                    <button type="submit" class="btn-blast" style="background:#8b5cf6; font-size:11px;">Web-BLAST</button>
+                    <button type="submit" class="btn-blast" style="background:#8b5cf6; font-size:11px;" title="Lokal im nt-BLAST bestaetigte Contig-Sequenz ({len(c_seq)} bp) an Web-BLAST senden">Web-BLAST</button>
                 </form>
                 '''
+            else:
+                c_btn = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
             denovo_rows_html += f'''
             <tr>
                 <td><span class="badge {d["category_badge"]}">{d["category"]}</span></td>
@@ -2823,7 +2866,7 @@ def generate_html_dashboard(results, dashboard_path):
                 <td>{d["align_len"]} bp</td>
                 <td>{d["evalue"]}</td>
                 <td><strong>{d["contig_len"]} bp</strong> ({d["read_support"]} Reads)</td>
-                <td>{c_btn}</td>
+                <td class="no-print-col">{c_btn}</td>
             </tr>
             '''
     else:
@@ -2841,7 +2884,7 @@ def generate_html_dashboard(results, dashboard_path):
     overview_link_html = ""
     if is_multi_sample or os.path.exists(overview_basename):
         overview_link_html = f'''
-        <div style="margin-top: 10px;">
+        <div class="no-print" style="margin-top: 10px;">
             <a href="{overview_basename}" style="display: inline-flex; align-items: center; gap: 6px; background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid #0284c7; padding: 6px 14px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: 600;">
                 Zusammenfassungs-Dashboard oeffnen ({overview_basename})
             </a>
@@ -3070,19 +3113,266 @@ def generate_html_dashboard(results, dashboard_path):
             line-height: 1.6;
             color: #cbd5e1;
         }}
+        .header {{
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            flex-wrap: wrap;
+            gap: 14px;
+        }}
+        .print-actions {{
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+        }}
+        .btn-print-pdf {{
+            background: linear-gradient(135deg, #8b5cf6, #6d28d9);
+            color: #ffffff;
+            border: 1px solid #a78bfa;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }}
+        .btn-print-pdf:hover {{
+            background: linear-gradient(135deg, #7c3aed, #5b21b6);
+        }}
+        .btn-print-tab {{
+            background: #1e293b;
+            color: #38bdf8;
+            border: 1px solid #0284c7;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }}
+        .btn-print-tab:hover {{
+            background: #0284c7;
+            color: #ffffff;
+        }}
+        .print-section-title {{
+            display: none;
+        }}
+        @page {{
+            size: A4 landscape;
+            margin: 10mm 8mm;
+        }}
+        @media print {{
+            * {{
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+                box-sizing: border-box !important;
+            }}
+            html, body {{
+                width: 100% !important;
+                max-width: 100% !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                background: #ffffff !important;
+                color: #0f172a !important;
+                font-size: 8.5pt !important;
+                line-height: 1.3 !important;
+            }}
+            .header {{
+                border-bottom: 2px solid #0284c7 !important;
+                padding-bottom: 6px !important;
+                margin-bottom: 10px !important;
+            }}
+            .header h1 {{
+                font-size: 15pt !important;
+                background: none !important;
+                -webkit-text-fill-color: #0f172a !important;
+                color: #0f172a !important;
+            }}
+            .header p, .header span, .header strong {{
+                color: #334155 !important;
+                font-size: 8pt !important;
+            }}
+            .no-print, .no-print-col, .tab-nav, .filter-btn, .search-box, form, .btn-blast, .btn-blast-sm, .print-actions {{
+                display: none !important;
+            }}
+            .print-section-title {{
+                display: block !important;
+                font-size: 11.5pt !important;
+                font-weight: 700 !important;
+                color: #0f172a !important;
+                border-bottom: 2px solid #0284c7 !important;
+                padding-bottom: 3px !important;
+                margin: 10px 0 8px 0 !important;
+                page-break-after: avoid !important;
+                break-after: avoid !important;
+            }}
+            body:not(.print-mode-current) .tab-pane {{
+                display: block !important;
+                margin-bottom: 14px !important;
+            }}
+            body.print-mode-current .tab-pane {{
+                display: none !important;
+            }}
+            body.print-mode-current .tab-pane.active {{
+                display: block !important;
+            }}
+            .card {{
+                background: #ffffff !important;
+                border: 1px solid #cbd5e1 !important;
+                border-radius: 6px !important;
+                padding: 8px 10px !important;
+                margin-bottom: 10px !important;
+                color: #0f172a !important;
+                box-shadow: none !important;
+            }}
+            .card h2, .card h3, .card h4 {{
+                color: #0f172a !important;
+                font-size: 10.5pt !important;
+                margin-top: 0 !important;
+                margin-bottom: 6px !important;
+            }}
+            .card .title {{
+                color: #475569 !important;
+                font-size: 7pt !important;
+            }}
+            .card .value {{
+                color: #0f172a !important;
+                font-size: 13pt !important;
+            }}
+            .stats-grid {{
+                display: grid !important;
+                grid-template-columns: repeat(7, 1fr) !important;
+                gap: 5px !important;
+                margin-bottom: 8px !important;
+            }}
+            .stats-grid .card {{
+                padding: 5px 6px !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .charts-row {{
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+                margin-bottom: 8px !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .js-plotly-plot, .plot-container, .svg-container {{
+                width: 100% !important;
+                max-width: 100% !important;
+                overflow: hidden !important;
+            }}
+            .guideline-box {{
+                background: #f8fafc !important;
+                border: 1px solid #cbd5e1 !important;
+                padding: 8px 10px !important;
+                margin-bottom: 8px !important;
+                color: #0f172a !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .guideline-box p, .guideline-box ul, .guideline-box li, .guideline-box div {{
+                color: #1e293b !important;
+                font-size: 8pt !important;
+                line-height: 1.35 !important;
+            }}
+            div[style*="overflow-x"] {{
+                overflow: visible !important;
+            }}
+            table {{
+                width: 100% !important;
+                max-width: 100% !important;
+                table-layout: fixed !important;
+                border-collapse: collapse !important;
+                font-size: 7pt !important;
+            }}
+            #primerTable, #blastConfirmedTable {{
+                font-size: 6.4pt !important;
+            }}
+            thead {{
+                display: table-header-group !important;
+            }}
+            tr {{
+                page-break-inside: avoid !important;
+                break-inside: avoid !important;
+            }}
+            th, td {{
+                padding: 3px 4px !important;
+                border: 1px solid #cbd5e1 !important;
+                color: #0f172a !important;
+                background: transparent !important;
+                word-break: break-word !important;
+                overflow-wrap: anywhere !important;
+                vertical-align: top !important;
+                min-width: 0 !important;
+                max-width: none !important;
+            }}
+            th {{
+                background: #e2e8f0 !important;
+                font-weight: 700 !important;
+            }}
+            td *, th *, .card strong {{
+                color: #0f172a !important;
+            }}
+            code {{
+                background: #f1f5f9 !important;
+                color: #0f172a !important;
+                border: 1px solid #cbd5e1 !important;
+                font-size: 6.2pt !important;
+                padding: 1px 2px !important;
+                word-break: break-all !important;
+                white-space: normal !important;
+            }}
+            .badge, .tag {{
+                font-size: 6.2pt !important;
+                padding: 1px 4px !important;
+                white-space: normal !important;
+                word-break: break-word !important;
+                color: #0f172a !important;
+                background: #f1f5f9 !important;
+                border: 1px solid #94a3b8 !important;
+            }}
+            .badge-both {{ background: #dcfce7 !important; color: #166534 !important; border-color: #16a34a !important; }}
+            .badge-fwd {{ background: #e0f2fe !important; color: #075985 !important; border-color: #0284c7 !important; }}
+            .badge-rev {{ background: #f3e8ff !important; color: #6b21a8 !important; border-color: #9333ea !important; }}
+            .badge-genus {{ background: #fef3c7 !important; color: #92400e !important; border-color: #d97706 !important; }}
+            .badge-species {{ background: #dbeafe !important; color: #1e40af !important; border-color: #2563eb !important; }}
+            .badge-tier0 {{ background: #cffafe !important; color: #155e75 !important; border-color: #0891b2 !important; }}
+            .badge-tier1 {{ background: #fee2e2 !important; color: #991b1b !important; border-color: #dc2626 !important; }}
+            .badge-tier2 {{ background: #e0f2fe !important; color: #075985 !important; border-color: #0284c7 !important; }}
+            .badge-tier3 {{ background: #f1f5f9 !important; color: #334155 !important; border-color: #64748b !important; }}
+        }}
     </style>
 </head>
 <body>
     <div class="header">
-        <h1>Erreger-Diagnostik &amp; Primer Dashboard</h1>
-        <p style="color: var(--text-secondary); margin: 6px 0 0 0;">
-            Probe: <code>{fastq_name}</code> | Modus: <strong>{search_mode}</strong> | Threads: <strong>{threads_used} Kerne</strong> | Speed: <strong>{rps_val:,.0f} Reads/s ({elapsed_val}s)</strong>
-        </p>
-        {overview_link_html}
+        <div>
+            <h1>Erreger-Diagnostik &amp; Primer Dashboard</h1>
+            <p style="color: var(--text-secondary); margin: 6px 0 0 0;">
+                Probe: <code>{fastq_name}</code> | Modus: <strong>{search_mode}</strong> | Threads: <strong>{threads_used} Kerne</strong> | Speed: <strong>{rps_val:,.0f} Reads/s ({elapsed_val}s)</strong>
+            </p>
+            {overview_link_html}
+        </div>
+        <div class="print-actions no-print">
+            <button type="button" class="btn-print-pdf" onclick="printDashboardA4('all')" title="Alle Reiter des Dashboards passend auf DIN A4 als PDF drucken">
+                🖨️ Alles als PDF (DIN A4)
+            </button>
+            <button type="button" class="btn-print-tab" onclick="printDashboardA4('current')" title="Nur den aktuell sichtbaren Reiter auf DIN A4 als PDF drucken">
+                📄 Aktueller Tab (DIN A4)
+            </button>
+        </div>
     </div>
 
     <!-- Tab Navigation Bar -->
-    <div class="tab-nav">
+    <div class="tab-nav no-print">
         <button class="tab-btn active" onclick="switchTab('tab-clinical', this)">🏥 Klinischer Erreger-Befund (Ampel)</button>
         <button class="tab-btn" onclick="switchTab('tab-blast-confirmed', this)" style="border-left: 3px solid #10b981;">
             🎯 BLAST-Bestaetigt (Genus) <span class="badge badge-both" style="font-size:11px; padding:2px 7px; margin-left:4px;">{blast_confirmed_count}</span>
@@ -3096,6 +3386,7 @@ def generate_html_dashboard(results, dashboard_path):
 
     <!-- TAB 1: KLINISCHER ERREGER-BEFUND (AMPEL & MULTI-LOCUS) -->
     <div id="tab-clinical" class="tab-pane active">
+        <h2 class="print-section-title">🏥 1. Klinischer Erreger-Befund (Diagnose-Ampel)</h2>
         <div class="stats-grid">
             <div class="card" style="border-left: 4px solid #10b981;">
                 <div class="title">Bestaetigt (Multi-Locus)</div>
@@ -3135,7 +3426,7 @@ def generate_html_dashboard(results, dashboard_path):
                         Automatische Evidenz-Synthese aus Multi-Locus PCR-Koinzidenz, minimap2 Referenz-Mapping und lokalem BLASTn gegen /mnt/blast_db/nt.
                     </div>
                 </div>
-                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                     <button class="filter-btn active" onclick="filterClinical('all', this)">Alle Erreger</button>
                     <button class="filter-btn" onclick="filterClinical('confirmed', this)">Nur Bestaetigt</button>
                     <button class="filter-btn" onclick="filterClinical('suspect', this)">Verdachtsfaelle</button>
@@ -3153,7 +3444,7 @@ def generate_html_dashboard(results, dashboard_path):
                         <th onclick="sortTable('clinicalTable', 4, true)">Gesamt-Reads</th>
                         <th onclick="sortTable('clinicalTable', 5, true)">Evidenz-Score</th>
                         <th>Validierung (minimap2 / BLAST)</th>
-                        <th>Details</th>
+                        <th class="no-print-col">Details</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -3165,6 +3456,7 @@ def generate_html_dashboard(results, dashboard_path):
 
     <!-- TAB: BLAST GENUS-BESTAETIGTE ERREGER (EXTRA TAB) -->
     <div id="tab-blast-confirmed" class="tab-pane">
+        <h2 class="print-section-title">🎯 2. Orthogonal BLAST-bestaetigte Erreger (Genus / Spezies)</h2>
         <div class="card" style="margin-bottom: 24px; border-left: 4px solid #10b981;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
                 <div>
@@ -3191,7 +3483,7 @@ def generate_html_dashboard(results, dashboard_path):
                         <th>E-Value</th>
                         <th onclick="sortTable('blastConfirmedTable', 8, true)">Contig / Aln</th>
                         <th onclick="sortTable('blastConfirmedTable', 9, true)">Reads</th>
-                        <th>Aktionen</th>
+                        <th class="no-print-col">Aktionen</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -3204,11 +3496,13 @@ def generate_html_dashboard(results, dashboard_path):
     
     <!-- TAB: KI-ARZTBERICHT & EPIKRISE -->
     <div id="tab-ai-report" class="tab-pane">
+        <h2 class="print-section-title">🤖 3. KI-Arztbericht &amp; Klinische Epikrise</h2>
         {ai_report_html}
     </div>
 
     <!-- TAB 2: PRIMER MATRIX (758 ASSAYS) -->
     <div id="tab-primers" class="tab-pane">
+        <h2 class="print-section-title">📊 4. Detaillierte Primer-Matrix &amp; Diagramme</h2>
         <div class="charts-row" style="display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-bottom:20px;">
             <div class="card"><div id="pieChart"></div></div>
             <div class="card"><div id="barChart"></div></div>
@@ -3216,7 +3510,7 @@ def generate_html_dashboard(results, dashboard_path):
 
         <div class="card">
             <h2>Detaillierte Primer Treffer Uebersicht (758 Assays)</h2>
-            <div style="display:flex; gap:8px; margin: 10px 0 16px 0; flex-wrap:wrap; align-items:center;">
+            <div class="no-print" style="display:flex; gap:8px; margin: 10px 0 16px 0; flex-wrap:wrap; align-items:center;">
                 <span style="font-size:12px; font-weight:600; color:var(--text-secondary);">Filter nach Tier:</span>
                 <button class="filter-btn active" onclick="filterTableByTier('all', this, 'primerTable')">Alle Assays</button>
                 <button class="filter-btn" style="border-left:3px solid #22d3ee;" onclick="filterTableByTier('0', this, 'primerTable')">Tier 0: Universal Barcoding</button>
@@ -3239,7 +3533,7 @@ def generate_html_dashboard(results, dashboard_path):
                         <th onclick="sortTable('primerTable', 8, true)">Nur FWD</th>
                         <th onclick="sortTable('primerTable', 9, true)">Nur REV</th>
                         <th onclick="sortTable('primerTable', 10, true)">Abstand</th>
-                        <th>BLAST Ueberpruefung</th>
+                        <th class="no-print-col">BLAST Ueberpruefung</th>
                     </tr>
                 </thead>
                 <tbody>{table_rows_html}</tbody>
@@ -3249,6 +3543,7 @@ def generate_html_dashboard(results, dashboard_path):
 
     <!-- TAB 3: DE-NOVO ENTDECKUNGEN (DARK MATTER) -->
     <div id="tab-denovo" class="tab-pane">
+        <h2 class="print-section-title">🔬 5. De-novo Entdeckungen (Dark Matter Discovery)</h2>
         <div class="card">
             <h2>De-novo Entdeckungen (Dark Matter Discovery)</h2>
             <p style="color:var(--text-secondary); font-size:13px;">
@@ -3265,7 +3560,7 @@ def generate_html_dashboard(results, dashboard_path):
                         <th>Alignment</th>
                         <th>E-Value</th>
                         <th>Contig &amp; Reads</th>
-                        <th>Aktionen</th>
+                        <th class="no-print-col">Aktionen</th>
                     </tr>
                 </thead>
                 <tbody>{denovo_rows_html}</tbody>
@@ -3275,6 +3570,7 @@ def generate_html_dashboard(results, dashboard_path):
 
     <!-- TAB 4: EXTRAHIERTE AMPLIKONS -->
     <div id="tab-amplicons" class="tab-pane">
+        <h2 class="print-section-title">📁 6. Extrahierte Amplikons</h2>
         <div class="card" style="margin-bottom: 24px;"><div id="distChart"></div></div>
         <div class="card">
             <h2>Extrahierte Amplicon Dateien (_frp_&lt;bp&gt;.fastq)</h2>
@@ -3285,7 +3581,7 @@ def generate_html_dashboard(results, dashboard_path):
                         <th onclick="sortTable('extractedAmpliconsTable', 1, true)">Reads</th>
                         <th onclick="sortTable('extractedAmpliconsTable', 2, true)">Laenge</th>
                         <th>Sequenz-Vorschau</th>
-                        <th>BLAST &amp; Export</th>
+                        <th class="no-print-col">BLAST &amp; Export</th>
                     </tr>
                 </thead>
                 <tbody>{extracted_table_html}</tbody>
@@ -3295,6 +3591,7 @@ def generate_html_dashboard(results, dashboard_path):
 
     <!-- TAB: LEITFADEN & NUTZUNGSANLEITUNG -->
     <div id="tab-guidelines" class="tab-pane">
+        <h2 class="print-section-title">📖 7. Leitfaden &amp; Befehlsreferenz (SHG Borreliose Hannover)</h2>
         <div class="card" style="border-left: 4px solid var(--accent-cyan);">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
                 <h2 style="margin:0; color:#38bdf8;">📖 Leitfaden, Programmnutzung &amp; Befehlsreferenz</h2>
@@ -3454,7 +3751,7 @@ python primer_suche.py --update-primers --target Babesia</pre>
             values: {json.dumps(match_values)},
             type: 'pie', hole: 0.4,
             marker: {{ colors: ['#10b981', '#06b6d4', '#8b5cf6', '#475569'] }}
-        }}], {{ title: '<b>Primer Match Verteilung</b>', paper_bgcolor: 'transparent', font: {{ color: '#f8fafc' }} }});
+        }}], {{ title: '<b>Primer Match Verteilung</b>', paper_bgcolor: 'transparent', font: {{ color: '#f8fafc' }} }}, {{ responsive: true }});
 
         Plotly.newPlot('barChart', [
             {{ x: {json.dumps(top_org_both)}, y: {json.dumps(top_org_labels)}, name: 'FWD & REV', type: 'bar', orientation: 'h', marker: {{ color: '#10b981' }} }},
@@ -3473,7 +3770,7 @@ python primer_suche.py --update-primers --target Babesia</pre>
 
         Plotly.newPlot('distChart', [{{
             x: {json.dumps(dist_labels)}, y: {json.dumps(dist_values)}, type: 'bar', marker: {{ color: '#3b82f6' }}
-        }}], {{ title: '<b>Basenpaare-Abstand Verteilung (_frp_ bp)</b>', paper_bgcolor: 'transparent', font: {{ color: '#f8fafc' }} }});
+        }}], {{ title: '<b>Basenpaare-Abstand Verteilung (_frp_ bp)</b>', paper_bgcolor: 'transparent', font: {{ color: '#f8fafc' }} }}, {{ responsive: true }});
 
         let hideContaminants = false;
 
@@ -3570,6 +3867,54 @@ python primer_suche.py --update-primers --target Babesia</pre>
             }});
             rows.forEach(r => tbody.appendChild(r));
         }}
+
+        function applyPrintPlotlyTheme() {{
+            if (typeof Plotly === 'undefined') return;
+            document.querySelectorAll('.js-plotly-plot').forEach(plotDiv => {{
+                try {{
+                    const inRow = !!plotDiv.closest('.charts-row');
+                    const targetWidth = inRow ? 460 : 940;
+                    Plotly.relayout(plotDiv, {{
+                        width: targetWidth,
+                        autosize: false,
+                        'font.color': '#0f172a',
+                        'xaxis.gridcolor': '#cbd5e1',
+                        'yaxis.gridcolor': '#cbd5e1',
+                        'yaxis.tickfont.color': '#0f172a'
+                    }});
+                }} catch (e) {{}}
+            }});
+        }}
+
+        function restoreScreenPlotlyTheme() {{
+            document.body.classList.remove('print-mode-current', 'print-mode-all');
+            if (typeof Plotly === 'undefined') return;
+            document.querySelectorAll('.js-plotly-plot').forEach(plotDiv => {{
+                try {{
+                    Plotly.relayout(plotDiv, {{
+                        width: null,
+                        autosize: true,
+                        'font.color': '#f8fafc',
+                        'xaxis.gridcolor': '#334155',
+                        'yaxis.gridcolor': '#334155',
+                        'yaxis.tickfont.color': '#f8fafc'
+                    }});
+                }} catch (e) {{}}
+            }});
+            window.dispatchEvent(new Event('resize'));
+        }}
+
+        function printDashboardA4(mode) {{
+            document.body.classList.remove('print-mode-current', 'print-mode-all');
+            document.body.classList.add(mode === 'current' ? 'print-mode-current' : 'print-mode-all');
+            applyPrintPlotlyTheme();
+            setTimeout(() => {{
+                window.print();
+            }}, 180);
+        }}
+
+        window.addEventListener('beforeprint', applyPrintPlotlyTheme);
+        window.addEventListener('afterprint', restoreScreenPlotlyTheme);
     </script>
 </body>
 </html>"""
@@ -3678,10 +4023,20 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
     org_both_sums = Counter()
     org_sample_presence = defaultdict(set)
     sample_positive_orgs = defaultdict(list)
+    confirmed_seq_by_sample_org = {}
+    confirmed_seq_by_org = {}
 
     for s in samples_meta:
         s_idx = s['index']
         s_res = s['results']
+        for v in s_res.get('minimap2_validations', []):
+            v_org = v.get('organism', '')
+            if v.get('genus_confirmed', False) and not is_likely_contaminant(v_org, v.get('local_blast_hit', '')):
+                q_seq = v.get('local_blast_query_seq') or clean_blast_query(v.get('contig_seq'), fallback_seq=v.get('rep_seq', ''))
+                if q_seq:
+                    confirmed_seq_by_sample_org[(s_idx, v_org)] = q_seq
+                    if v_org not in confirmed_seq_by_org:
+                        confirmed_seq_by_org[v_org] = q_seq
         p_stats = s_res.get('primer_stats', {})
         pair_seqs = s_res.get('extracted_pair_seqs', {})
 
@@ -3745,7 +4100,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
         sample_rows_html += f"""
         <tr>
             <td><strong><code>{s['name']}</code></strong></td>
-            <td>
+            <td class="no-print-col">
                 <a href="{s['dash_base']}" target="_blank" class="btn-blast" style="background:#0284c7; padding:5px 10px; font-size:12px;" title="Einzel-Dashboard für {s['name']} öffnen">
                     📊 Dashboard öffnen ↗
                 </a>
@@ -3777,7 +4132,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
     matrix_th_html += f'<th onclick="sortTable(\'matrixTable\', {col_idx}, true)" class="sort-desc">Gesamt FWD & REV ⇕</th>'; col_idx += 1
     matrix_th_html += f'<th onclick="sortTable(\'matrixTable\', {col_idx}, true)">Gesamt FWD ⇕</th>'; col_idx += 1
     matrix_th_html += f'<th onclick="sortTable(\'matrixTable\', {col_idx}, true)">Gesamt REV ⇕</th>'; col_idx += 1
-    matrix_th_html += f'<th>Aktionen / BLAST</th>'
+    matrix_th_html += f'<th class="no-print-col">Aktionen / BLAST</th>'
 
     matrix_rows_html = ""
     for pair_id, pdata in sorted_matrix:
@@ -3787,23 +4142,21 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
         badge_class = "badge-genus" if taxa_type == 'Genus' else "badge-species"
 
         blast_primer_url = f"https://www.ncbi.nlm.nih.gov/tools/primer-blast/index.cgi?PRIMER_LEFT_INPUT={fwd_seq}&PRIMER_RIGHT_INPUT={rev_seq}"
-        blast_fwd_url = f"https://blast.ncbi.nlm.nih.gov/Blast.cgi?PROGRAM=blastn&PAGE_TYPE=BlastSearch&QUERY={fwd_seq}"
-        blast_rev_url = f"https://blast.ncbi.nlm.nih.gov/Blast.cgi?PROGRAM=blastn&PAGE_TYPE=BlastSearch&QUERY={rev_seq}"
 
-        amp_seq = pdata['amplicon_seq']
-        amp_btn_html = ""
-        if amp_seq:
-            clean_amp = amp_seq.strip().upper()
+        verified_seq = confirmed_seq_by_org.get(pdata['Organism'], '')
+        if verified_seq:
             amp_btn_html = f"""
             <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                 <input type="hidden" name="PROGRAM" value="blastn">
                 <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
-                <input type="hidden" name="QUERY" value="{clean_amp}">
-                <button type="submit" class="btn-blast" style="background:#0ea5e9;" title="Extrahierte Amplikon-Sequenz ({len(clean_amp)} bp) mit NCBI BLASTN prüfen">
-                    🔍 Amplikon
+                <input type="hidden" name="QUERY" value="{verified_seq}">
+                <button type="submit" class="btn-blast" style="background:#10b981;" title="Lokal im nt-BLAST (Genus) bestätigte Sequenz ({len(verified_seq)} bp) an NCBI Web-BLAST senden">
+                    🎯 Web-BLAST
                 </button>
             </form>
             """
+        else:
+            amp_btn_html = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
 
         sample_cells_html = ""
         for s in samples_meta:
@@ -3830,12 +4183,10 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
             <td><span class="badge badge-both" style="font-size:13px; font-weight:700;">{pdata['total_both']:,}</span></td>
             <td><span class="badge badge-fwd">{pdata['total_fwd']:,}</span></td>
             <td><span class="badge badge-rev">{pdata['total_rev']:,}</span></td>
-            <td>
+            <td class="no-print-col">
                 <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                     {amp_btn_html}
-                    <a href="{blast_primer_url}" target="_blank" class="btn-blast" title="Primer-BLAST bei NCBI durchführen">🧬 Primer-BLAST</a>
-                    <a href="{blast_fwd_url}" target="_blank" class="btn-blast-sm" title="Forward Primer mit BLASTN abgleichen">FWD</a>
-                    <a href="{blast_rev_url}" target="_blank" class="btn-blast-sm" title="Reverse Primer mit BLASTN abgleichen">REV</a>
+                    <a href="{blast_primer_url}" target="_blank" class="btn-blast-sm" title="Primer-BLAST bei NCBI durchführen">🧬 Primer-BLAST</a>
                 </div>
             </td>
         </tr>
@@ -3860,21 +4211,23 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
             cand_link = f'<a href="{v["candidate_fastq_rel"]}" class="btn-blast-sm" target="_blank">📁 Reads</a>' if v.get("candidate_fastq_rel") else "-"
             contig_btn = f'<a href="{v["contig_rel"]}" class="btn-blast-sm" style="background:#10b981; color:white;" target="_blank" title="{v.get("assembly_method", "Micro-Assembly")}: {v.get("contig_len", 0):,} bp">🧬 {v.get("contig_len", 0):,} bp Contig</a>' if v.get("contig_rel") else ""
 
-            clean_rep = clean_blast_query(v.get("contig_seq"), fallback_seq=v.get("rep_seq", ""))
-            blast_btn = ""
+            is_confirmed_val = v.get('genus_confirmed', False) and not is_likely_contaminant(v.get('organism', ''), v.get('local_blast_hit', ''))
+            clean_rep = (v.get('local_blast_query_seq') or clean_blast_query(v.get("contig_seq"), fallback_seq=v.get("rep_seq", ""))) if is_confirmed_val else ""
             if clean_rep:
-                blast_lbl = "🌐 Web-BLAST (NCBI)" if v.get("contig_seq") else "🌐 Web-BLAST"
-                blast_title = f"Assemblierten {v.get('assembly_method', '')} Konsensus-Contig ({len(clean_rep)} bp) online bei NCBI BLASTN abgleichen (ideal zur Bestätigung beim Weitergeben der HTML-Datei)" if v.get("contig_seq") else f"Repräsentativen Read ({len(clean_rep)} bp) online bei NCBI BLASTN abgleichen"
+                blast_lbl = "🎯 Web-BLAST (NCBI)" if v.get("contig_seq") else "🎯 Web-BLAST"
+                blast_title = f"Lokal im nt-BLAST (Genus) bestätigte Sequenz ({len(clean_rep)} bp) online bei NCBI BLASTN abgleichen"
                 blast_btn = f"""
                 <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                     <input type="hidden" name="PROGRAM" value="blastn">
                     <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
                     <input type="hidden" name="QUERY" value="{clean_rep}">
-                    <button type="submit" class="btn-blast" style="background:#0284c7; font-weight:600;" title="{blast_title}">
+                    <button type="submit" class="btn-blast" style="background:#10b981; font-weight:600;" title="{blast_title}">
                         {blast_lbl}
                     </button>
                 </form>
                 """
+            else:
+                blast_btn = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
 
             local_hit = v.get("local_blast_hit")
             if local_hit:
@@ -3896,7 +4249,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                 <td><strong>{v['covered_bp']:,} bp</strong> <span style="font-size:11px; color:var(--text-secondary);">({v['top_rname']})</span></td>
                 <td><span class="badge {v['verdict_badge']}" style="font-weight:700;">{v['verdict']}</span></td>
                 <td>{local_blast_html}</td>
-                <td>
+                <td class="no-print-col">
                     <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                         {cand_link}
                         {bam_link}
@@ -3925,7 +4278,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                             <th onclick="sortTable('summaryMinimap2Table', 5, false)">Locus / Abdeckung ⇕</th>
                             <th onclick="sortTable('summaryMinimap2Table', 6, false)">Validierungs-Ergebnis ⇕</th>
                             <th onclick="sortTable('summaryMinimap2Table', 7, false)">Lokaler BLAST (/mnt/blast_db/nt) ⇕</th>
-                            <th>Dateien &amp; Web-BLAST</th>
+                            <th class="no-print-col">Dateien &amp; Web-BLAST</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -3942,22 +4295,40 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
         s_res = s['results']
         ext_counts = s_res.get('extracted_counts', {})
         ext_seqs = s_res.get('extracted_seqs', {})
+        ext_orgs = s_res.get('extracted_file_orgs', {})
         for fname, count in ext_counts.items():
             clean_seq = ext_seqs.get(fname, '').strip().upper()
             seq_len = len(clean_seq)
             preview_seq = f"{clean_seq[:35]}...{clean_seq[-25:]}" if seq_len > 65 else clean_seq
 
+            org_match = ext_orgs.get(fname, '')
+            verified_seq = confirmed_seq_by_sample_org.get((s['index'], org_match), '') if org_match else ''
+            if not verified_seq:
+                fname_l = fname.lower()
+                for (s_i, c_org), c_qseq in confirmed_seq_by_sample_org.items():
+                    if s_i == s['index']:
+                        clean_c_org = re.sub(r'[^a-zA-Z0-9_-]', '_', c_org)[:30].lower()
+                        if clean_c_org and clean_c_org in fname_l:
+                            verified_seq = c_qseq
+                            break
+
             if clean_seq:
-                blast_btn = f"""
-                <div style="display:flex; gap:6px; align-items:center;">
+                if verified_seq:
+                    web_blast_part = f"""
                     <form action="https://blast.ncbi.nlm.nih.gov/Blast.cgi" method="POST" target="_blank" style="margin:0; display:inline-block;">
                         <input type="hidden" name="PROGRAM" value="blastn">
                         <input type="hidden" name="PAGE_TYPE" value="BlastSearch">
-                        <input type="hidden" name="QUERY" value="{clean_seq}">
-                        <button type="submit" class="btn-blast" title="Extrahierte Sequenz ({seq_len} bp) direkt an NCBI BLASTN senden">
-                            🔍 BLAST Sequenz
+                        <input type="hidden" name="QUERY" value="{verified_seq}">
+                        <button type="submit" class="btn-blast" style="background:#10b981;" title="Lokal im nt-BLAST (Genus) bestätigte Sequenz ({len(verified_seq)} bp) direkt an NCBI BLASTN senden">
+                            🎯 Web-BLAST
                         </button>
                     </form>
+                    """
+                else:
+                    web_blast_part = '<span class="tag" style="color:#94a3b8; font-size:10px;">Kein Genus-BLAST</span>'
+                blast_btn = f"""
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    {web_blast_part}
                     <button type="button" class="btn-blast-sm" onclick="navigator.clipboard.writeText('{clean_seq}'); this.innerText='✓ Kopiert'; setTimeout(() => this.innerText='📋', 2000);" title="Sequenz in die Zwischenablage kopieren">
                         📋
                     </button>
@@ -3982,7 +4353,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                 <td><span class="badge badge-both">{count:,} Reads</span></td>
                 <td><strong>{seq_len} bp</strong></td>
                 <td style="max-width:350px;">{seq_cell}</td>
-                <td>{blast_btn}</td>
+                <td class="no-print-col">{blast_btn}</td>
             </tr>
             """
     if not amplicons_rows_html:
@@ -4257,6 +4628,236 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
         .guideline-box li {{
             margin-bottom: 6px;
         }}
+        .print-actions {{
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+        }}
+        .btn-print-pdf {{
+            background: linear-gradient(135deg, #8b5cf6, #6d28d9);
+            color: #ffffff;
+            border: 1px solid #a78bfa;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }}
+        .btn-print-pdf:hover {{
+            background: linear-gradient(135deg, #7c3aed, #5b21b6);
+        }}
+        .btn-print-tab {{
+            background: #1e293b;
+            color: #38bdf8;
+            border: 1px solid #0284c7;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }}
+        .btn-print-tab:hover {{
+            background: #0284c7;
+            color: #ffffff;
+        }}
+        .print-section-title {{
+            display: none;
+        }}
+        @page {{
+            size: A4 landscape;
+            margin: 10mm 8mm;
+        }}
+        @media print {{
+            * {{
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+                box-sizing: border-box !important;
+            }}
+            html, body {{
+                width: 100% !important;
+                max-width: 100% !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                background: #ffffff !important;
+                color: #0f172a !important;
+                font-size: 8.5pt !important;
+                line-height: 1.3 !important;
+            }}
+            .header {{
+                border-bottom: 2px solid #0284c7 !important;
+                padding-bottom: 6px !important;
+                margin-bottom: 10px !important;
+            }}
+            .header h1 {{
+                font-size: 15pt !important;
+                background: none !important;
+                -webkit-text-fill-color: #0f172a !important;
+                color: #0f172a !important;
+            }}
+            .header p, .header span, .header strong {{
+                color: #334155 !important;
+                font-size: 8pt !important;
+            }}
+            .no-print, .no-print-col, .tab-nav, .filter-btn, .search-box, form, .btn-blast, .btn-blast-sm, .print-actions {{
+                display: none !important;
+            }}
+            .print-section-title {{
+                display: block !important;
+                font-size: 11.5pt !important;
+                font-weight: 700 !important;
+                color: #0f172a !important;
+                border-bottom: 2px solid #0284c7 !important;
+                padding-bottom: 3px !important;
+                margin: 10px 0 8px 0 !important;
+                page-break-after: avoid !important;
+                break-after: avoid !important;
+            }}
+            body:not(.print-mode-current) .tab-pane {{
+                display: block !important;
+                margin-bottom: 14px !important;
+            }}
+            body.print-mode-current .tab-pane {{
+                display: none !important;
+            }}
+            body.print-mode-current .tab-pane.active {{
+                display: block !important;
+            }}
+            .card {{
+                background: #ffffff !important;
+                border: 1px solid #cbd5e1 !important;
+                border-radius: 6px !important;
+                padding: 8px 10px !important;
+                margin-bottom: 10px !important;
+                color: #0f172a !important;
+                box-shadow: none !important;
+            }}
+            .card h2, .card h3, .card h4 {{
+                color: #0f172a !important;
+                font-size: 10.5pt !important;
+                margin-top: 0 !important;
+                margin-bottom: 6px !important;
+            }}
+            .card .title {{
+                color: #475569 !important;
+                font-size: 7pt !important;
+            }}
+            .card .value {{
+                color: #0f172a !important;
+                font-size: 13pt !important;
+            }}
+            .stats-grid {{
+                display: grid !important;
+                grid-template-columns: repeat(7, 1fr) !important;
+                gap: 5px !important;
+                margin-bottom: 8px !important;
+            }}
+            .stats-grid .card {{
+                padding: 5px 6px !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .charts-row {{
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+                margin-bottom: 8px !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .js-plotly-plot, .plot-container, .svg-container {{
+                width: 100% !important;
+                max-width: 100% !important;
+                overflow: hidden !important;
+            }}
+            .guideline-box {{
+                background: #f8fafc !important;
+                border: 1px solid #cbd5e1 !important;
+                padding: 8px 10px !important;
+                margin-bottom: 8px !important;
+                color: #0f172a !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }}
+            .guideline-box p, .guideline-box ul, .guideline-box li, .guideline-box div {{
+                color: #1e293b !important;
+                font-size: 8pt !important;
+                line-height: 1.35 !important;
+            }}
+            div[style*="overflow-x"] {{
+                overflow: visible !important;
+            }}
+            table {{
+                width: 100% !important;
+                max-width: 100% !important;
+                table-layout: fixed !important;
+                border-collapse: collapse !important;
+                font-size: 7pt !important;
+            }}
+            #matrixTable, #summaryMinimap2Table {{
+                font-size: 6.4pt !important;
+            }}
+            thead {{
+                display: table-header-group !important;
+            }}
+            tr {{
+                page-break-inside: avoid !important;
+                break-inside: avoid !important;
+            }}
+            th, td {{
+                padding: 3px 4px !important;
+                border: 1px solid #cbd5e1 !important;
+                color: #0f172a !important;
+                background: transparent !important;
+                word-break: break-word !important;
+                overflow-wrap: anywhere !important;
+                vertical-align: top !important;
+                min-width: 0 !important;
+                max-width: none !important;
+            }}
+            th {{
+                background: #e2e8f0 !important;
+                font-weight: 700 !important;
+            }}
+            td *, th *, .card strong {{
+                color: #0f172a !important;
+            }}
+            code {{
+                background: #f1f5f9 !important;
+                color: #0f172a !important;
+                border: 1px solid #cbd5e1 !important;
+                font-size: 6.2pt !important;
+                padding: 1px 2px !important;
+                word-break: break-all !important;
+                white-space: normal !important;
+            }}
+            .badge, .tag {{
+                font-size: 6.2pt !important;
+                padding: 1px 4px !important;
+                white-space: normal !important;
+                word-break: break-word !important;
+                color: #0f172a !important;
+                background: #f1f5f9 !important;
+                border: 1px solid #94a3b8 !important;
+            }}
+            .badge-both {{ background: #dcfce7 !important; color: #166534 !important; border-color: #16a34a !important; }}
+            .badge-fwd {{ background: #e0f2fe !important; color: #075985 !important; border-color: #0284c7 !important; }}
+            .badge-rev {{ background: #f3e8ff !important; color: #6b21a8 !important; border-color: #9333ea !important; }}
+            .badge-genus {{ background: #fef3c7 !important; color: #92400e !important; border-color: #d97706 !important; }}
+            .badge-species {{ background: #dbeafe !important; color: #1e40af !important; border-color: #2563eb !important; }}
+            .badge-tier0 {{ background: #cffafe !important; color: #155e75 !important; border-color: #0891b2 !important; }}
+            .badge-tier1 {{ background: #fee2e2 !important; color: #991b1b !important; border-color: #dc2626 !important; }}
+            .badge-tier2 {{ background: #e0f2fe !important; color: #075985 !important; border-color: #0284c7 !important; }}
+            .badge-tier3 {{ background: #f1f5f9 !important; color: #334155 !important; border-color: #64748b !important; }}
+        }}
     </style>
 </head>
 <body>
@@ -4268,22 +4869,31 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                     Analysierte Dateien: <strong>{num_samples} FASTQ-Proben</strong> | Suchmodus: <strong>{search_mode}</strong> | Erstellt am: <strong>{timestamp}</strong>
                 </p>
             </div>
-            <div>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                 <span class="badge" style="background:#1e3a8a; color:#bfdbfe; border:1px solid #3b82f6; font-size:13px; padding:6px 14px;">
                     Multi-Sample Summary
                 </span>
+                <div class="print-actions no-print">
+                    <button type="button" class="btn-print-pdf" onclick="printDashboardA4('all')" title="Alle Reiter des Dashboards passend auf DIN A4 als PDF drucken">
+                        🖨️ Alles als PDF (DIN A4)
+                    </button>
+                    <button type="button" class="btn-print-tab" onclick="printDashboardA4('current')" title="Nur den aktuell sichtbaren Reiter auf DIN A4 als PDF drucken">
+                        📄 Aktueller Tab (DIN A4)
+                    </button>
+                </div>
             </div>
         </div>
     </div>
 
     <!-- Tab Navigation Bar -->
-    <div class="tab-nav">
+    <div class="tab-nav no-print">
         <button class="tab-btn active" onclick="switchOverviewTab('tab-overview-dashboard', this)">📊 Multi-Probe Übersicht &amp; Matrix</button>
         <button class="tab-btn" onclick="switchOverviewTab('tab-overview-guidelines', this)">📖 Vorgehen &amp; Leitfaden (SHG Borreliose Hannover)</button>
     </div>
 
     <!-- TAB 1: OVERVIEW DASHBOARD CONTENT -->
     <div id="tab-overview-dashboard" class="tab-pane active">
+        <h2 class="print-section-title">📊 1. Multi-Probe Gesamtübersicht &amp; Matrix</h2>
 
     <div class="stats-grid">
         <div class="card">
@@ -4335,7 +4945,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
             <thead>
                 <tr>
                     <th onclick="sortTable('sampleSummaryTable', 0, false)">Probe / FASTQ-Datei ⇕</th>
-                    <th>Einzel-Dashboard</th>
+                    <th class="no-print-col">Einzel-Dashboard</th>
                     <th onclick="sortTable('sampleSummaryTable', 2, true)">Geprüfte Reads ⇕</th>
                     <th onclick="sortTable('sampleSummaryTable', 3, true)" class="sort-desc">FWD &amp; REV ⇕</th>
                     <th onclick="sortTable('sampleSummaryTable', 4, true)">Nur FWD ⇕</th>
@@ -4356,7 +4966,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                     💡 Vergleicht die Trefferhäufigkeiten je Probe. Klicke auf Spaltenköpfe zum Sortieren oder nutze den <strong>BLAST-Button</strong> zur NCBI-Verifizierung.
                 </p>
             </div>
-            <div>
+            <div class="no-print">
                 <input type="text" id="matrixSearch" class="search-box" onkeyup="filterMatrixTable()" placeholder="🔍 Erreger, Gen oder Primer suchen...">
             </div>
         </div>
@@ -4386,7 +4996,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                         <th onclick="sortTable('ampliconsTable', 2, true)" class="sort-desc">Extrahierte Reads ⇕</th>
                         <th onclick="sortTable('ampliconsTable', 3, true)">Länge ⇕</th>
                         <th>Extrahierte Sequenz (Vorschau)</th>
-                        <th>BLAST Überprüfung &amp; Aktionen</th>
+                        <th class="no-print-col">BLAST Überprüfung &amp; Aktionen</th>
                     </tr>
                 </thead>
                 <tbody>{amplicons_rows_html}</tbody>
@@ -4397,6 +5007,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
     <!-- TAB 2: VORGEHEN & LEITFADEN SHG BORRELIOSE HANNOVER -->
     <!-- TAB: LEITFADEN & NUTZUNGSANLEITUNG -->
     <div id="tab-overview-guidelines" class="tab-pane">
+        <h2 class="print-section-title">📖 2. Leitfaden &amp; Befehlsreferenz (SHG Borreliose Hannover)</h2>
         <div class="card" style="border-left: 4px solid var(--accent-cyan);">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
                 <h2 style="margin:0; color:#38bdf8;">📖 Leitfaden, Programmnutzung &amp; Befehlsreferenz</h2>
@@ -4547,7 +5158,7 @@ python primer_suche.py --update-primers --target Babesia</pre>
                 </div>
             </div>
         </div>
-    </div>B 2 -->
+    </div> <!-- END TAB 2 -->
 
     <script>
         // 1. Bar Chart: Samples Comparison
@@ -4701,6 +5312,54 @@ python primer_suche.py --update-primers --target Babesia</pre>
             // Trigger Plotly relayout to adjust responsive charts when switching tabs
             window.dispatchEvent(new Event('resize'));
         }}
+
+        function applyPrintPlotlyTheme() {{
+            if (typeof Plotly === 'undefined') return;
+            document.querySelectorAll('.js-plotly-plot').forEach(plotDiv => {{
+                try {{
+                    const inRow = !!plotDiv.closest('.charts-row');
+                    const targetWidth = inRow ? 460 : 940;
+                    Plotly.relayout(plotDiv, {{
+                        width: targetWidth,
+                        autosize: false,
+                        'font.color': '#0f172a',
+                        'xaxis.gridcolor': '#cbd5e1',
+                        'yaxis.gridcolor': '#cbd5e1',
+                        'yaxis.tickfont.color': '#0f172a'
+                    }});
+                }} catch (e) {{}}
+            }});
+        }}
+
+        function restoreScreenPlotlyTheme() {{
+            document.body.classList.remove('print-mode-current', 'print-mode-all');
+            if (typeof Plotly === 'undefined') return;
+            document.querySelectorAll('.js-plotly-plot').forEach(plotDiv => {{
+                try {{
+                    Plotly.relayout(plotDiv, {{
+                        width: null,
+                        autosize: true,
+                        'font.color': '#f8fafc',
+                        'xaxis.gridcolor': '#334155',
+                        'yaxis.gridcolor': '#334155',
+                        'yaxis.tickfont.color': '#f8fafc'
+                    }});
+                }} catch (e) {{}}
+            }});
+            window.dispatchEvent(new Event('resize'));
+        }}
+
+        function printDashboardA4(mode) {{
+            document.body.classList.remove('print-mode-current', 'print-mode-all');
+            document.body.classList.add(mode === 'current' ? 'print-mode-current' : 'print-mode-all');
+            applyPrintPlotlyTheme();
+            setTimeout(() => {{
+                window.print();
+            }}, 180);
+        }}
+
+        window.addEventListener('beforeprint', applyPrintPlotlyTheme);
+        window.addEventListener('afterprint', restoreScreenPlotlyTheme);
     </script>
 </body>
 </html>
