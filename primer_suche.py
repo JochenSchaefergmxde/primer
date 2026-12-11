@@ -29,6 +29,7 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 
 import re
 import io
+import math
 import csv
 import glob
 import gzip
@@ -1109,6 +1110,415 @@ def clean_blast_query(seq, fallback_seq=""):
 
     return s[:2000] if len(s) >= 50 else (fallback_seq or "")
 
+def _normalize_mate_id(read_str):
+    """Normalizes FASTQ header read ID by stripping '@' and Illumina /1 or /2 mate suffixes."""
+    first_line = str(read_str).split('\n', 1)[0].strip()
+    if first_line.startswith('@'):
+        first_line = first_line[1:]
+    tok = first_line.split()[0] if first_line else ''
+    return re.sub(r'/[12]$', '', tok)
+
+
+def compute_split_hit_metrics(fwd_count, rev_count, reads_info=None, pair_id=None):
+    """
+    Computes split-hit quotient metrics for cases where Forward and Reverse primers occur
+    in separate reads (BOTH == 0):
+      - balance_q: min(F, R) / max(F, R) in [0, 1]
+      - harmonic_depth: 2*F*R / (F + R)
+      - mate_pairs: count of shared Illumina paired-end mate IDs (/1 and /2)
+      - split_score: composite score (0-100) for prioritization & clinical suspicion
+    """
+    fwd_c = int(fwd_count or 0)
+    rev_c = int(rev_count or 0)
+    if fwd_c > 0 and rev_c > 0:
+        balance_q = min(fwd_c, rev_c) / max(fwd_c, rev_c)
+        harmonic_depth = (2.0 * fwd_c * rev_c) / (fwd_c + rev_c)
+    else:
+        balance_q = 0.0
+        harmonic_depth = 0.0
+
+    mate_pairs = 0
+    if reads_info and fwd_c > 0 and rev_c > 0:
+        fwd_ids = set()
+        rev_ids = set()
+        for hit_type, read_str, p_id in reads_info:
+            if pair_id is not None and p_id != pair_id:
+                continue
+            mid = _normalize_mate_id(read_str)
+            if not mid:
+                continue
+            if hit_type == 'ANCHOR_FWD':
+                fwd_ids.add(mid)
+            elif hit_type == 'ANCHOR_REV':
+                rev_ids.add(mid)
+        mate_pairs = len(fwd_ids & rev_ids)
+
+    split_score = 0
+    if fwd_c > 0 and rev_c > 0:
+        split_score = min(
+            100,
+            int(round(balance_q * 50))
+            + min(30, int(round(math.log2(1.0 + harmonic_depth) * 10)))
+            + (20 if mate_pairs > 0 else 0)
+        )
+
+    return {
+        'balance_q': round(balance_q, 2),
+        'harmonic_depth': round(harmonic_depth, 1),
+        'mate_pairs': mate_pairs,
+        'split_score': split_score
+    }
+
+
+def _find_suffix_prefix_overlap(left_seq, right_seq, min_overlap=25, min_ident=0.95, anchor_k=12):
+    """
+    Finds the longest overlap between the suffix of left_seq and prefix of right_seq
+    with length >= min_overlap and nucleotide identity >= min_ident.
+    Returns (overlap_len, identity_fraction) or (0, 0.0).
+    """
+    l_len = len(left_seq)
+    r_len = len(right_seq)
+    if l_len < min_overlap or r_len < min_overlap:
+        return 0, 0.0
+
+    anchor_k = min(anchor_k, min_overlap)
+    # Sample anchors within the first min(r_len, 150) bases of right_seq to tolerate sequencing mismatches
+    max_probe = min(r_len - anchor_k, max(min_overlap, 150) - anchor_k)
+    cand_ovs = set()
+    tail_start = max(0, l_len - r_len)
+
+    step = max(1, anchor_k // 2)
+    for j in range(0, max_probe + 1, step):
+        kmer = right_seq[j:j + anchor_k]
+        if 'N' in kmer:
+            continue
+        search_pos = tail_start
+        while True:
+            pos = left_seq.find(kmer, search_pos)
+            if pos == -1:
+                break
+            start_in_left = pos - j
+            ov = l_len - start_in_left
+            if min_overlap <= ov <= r_len:
+                cand_ovs.add(ov)
+            search_pos = pos + 1
+
+    if not cand_ovs:
+        return 0, 0.0
+
+    best_ov = 0
+    best_ident = 0.0
+    max_allowed_mm = int((1.0 - min_ident) * r_len) + 2
+
+    for ov in sorted(cand_ovs, reverse=True):
+        if ov < best_ov:
+            break
+        l_sub = left_seq[l_len - ov:]
+        r_sub = right_seq[:ov]
+        max_mm = int(ov * (1.0 - min_ident) + 1e-9)
+        if l_sub == r_sub:
+            return ov, 1.0
+        mm = 0
+        for a, b in zip(l_sub, r_sub):
+            if a != b:
+                mm += 1
+                if mm > max_mm or mm > max_allowed_mm:
+                    break
+        if mm <= max_mm:
+            ident = (ov - mm) / ov
+            if ident >= min_ident:
+                if ov > best_ov or (ov == best_ov and ident > best_ident):
+                    best_ov = ov
+                    best_ident = ident
+
+    return best_ov, best_ident
+
+
+def _orient_split_reads(reads_info, pair_id, fwd_seq, rev_seq, max_mismatches=1):
+    """
+    Extracts and orients split ANCHOR_FWD and ANCHOR_REV reads into canonical
+    5'-FWD---> and <---RC(REV)-3' sense amplicon orientation.
+    Returns (oriented_fwd_list, oriented_rev_list), sorted longest-first.
+    """
+    if not reads_info or not fwd_seq or not rev_seq:
+        return [], []
+
+    fwd_re = iupac_to_regex(fwd_seq, max_mismatches)
+    fwd_rc_re = iupac_to_regex(reverse_complement(fwd_seq), max_mismatches)
+    rev_re = iupac_to_regex(rev_seq, max_mismatches)
+    rev_rc_re = iupac_to_regex(reverse_complement(rev_seq), max_mismatches)
+
+    fwd_set = set()
+    rev_set = set()
+
+    for hit_type, read_str, p_id in reads_info:
+        if pair_id is not None and p_id != pair_id:
+            continue
+        lines = read_str.split('\n')
+        if len(lines) < 2:
+            continue
+        seq_u = lines[1].strip().upper()
+        if len(seq_u) < 40:
+            continue
+
+        if hit_type == 'ANCHOR_FWD':
+            m = fwd_re.search(seq_u)
+            if m:
+                fwd_set.add(seq_u[m.start():])
+            else:
+                m_rc = fwd_rc_re.search(seq_u)
+                if m_rc:
+                    rc = reverse_complement(seq_u)
+                    m2 = fwd_re.search(rc)
+                    if m2:
+                        fwd_set.add(rc[m2.start():])
+        elif hit_type == 'ANCHOR_REV':
+            m_rc = rev_rc_re.search(seq_u)
+            if m_rc:
+                rev_set.add(seq_u[:m_rc.end()])
+            else:
+                m = rev_re.search(seq_u)
+                if m:
+                    rc = reverse_complement(seq_u)
+                    m2 = rev_rc_re.search(rc)
+                    if m2:
+                        rev_set.add(rc[:m2.end()])
+
+    oriented_fwd = sorted(fwd_set, key=len, reverse=True)[:30]
+    oriented_rev = sorted(rev_set, key=len, reverse=True)[:30]
+    return oriented_fwd, oriented_rev
+
+
+def _is_plausible_amplicon_len(length, expected_size=0):
+    """Validates reconstructed amplicon length against minimum floor and expected assay size."""
+    if length < 60:
+        return False
+    try:
+        exp = int(expected_size or 0)
+    except Exception:
+        exp = 0
+    if exp > 0:
+        low = max(60, int(exp * 0.5))
+        high = max(250, int(exp * 1.8))
+        return low <= length <= high
+    return length <= 1500
+
+
+def reconstruct_direct_overlap_amplicon(reads_info, pair_id, fwd_seq, rev_seq, expected_size=0, min_overlap=25, min_ident=0.95, max_mismatches=1):
+    """
+    Stufe A: Reconstructs a full amplicon directly by merging overlapping oriented FWD and REV
+    split reads without requiring external bridging reads or a reference genome.
+    """
+    oriented_fwd, oriented_rev = _orient_split_reads(reads_info, pair_id, fwd_seq, rev_seq, max_mismatches=max_mismatches)
+    if not oriented_fwd or not oriented_rev:
+        return {'reconstructed': False}
+
+    try:
+        exp = int(expected_size or 0)
+    except Exception:
+        exp = 0
+
+    best = None
+    best_rank = None
+
+    for f_s in oriented_fwd:
+        for r_s in oriented_rev:
+            ov, ident = _find_suffix_prefix_overlap(f_s, r_s, min_overlap=min_overlap, min_ident=min_ident)
+            if ov >= min_overlap:
+                merged = f_s + r_s[ov:]
+                if not _is_plausible_amplicon_len(len(merged), exp):
+                    continue
+                size_penalty = -abs(len(merged) - exp) if exp > 0 else 0
+                rank = (ov * ident, size_penalty, len(merged))
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best = (merged, ov, ident)
+
+    if not best:
+        return {'reconstructed': False}
+
+    merged_seq, best_ov, best_ident = best
+    return {
+        'reconstructed': True,
+        'method': 'Split Direct Overlap',
+        'amplicon_seq': merged_seq,
+        'amplicon_len': len(merged_seq),
+        'overlap_bp': best_ov,
+        'overlap_ident': round(best_ident * 100.0, 1),
+        'bridge_steps': 0,
+        'pair_id': pair_id
+    }
+
+
+def bridge_split_amplicons_from_fastq(split_targets, fastq_path, output_dir, prefix, threads=4, max_reads=None, max_steps=5, min_overlap=25, min_ident=0.95):
+    """
+    Stufe B: Iterative Primer-Walking / Split-Amplicon Bridging.
+    Streams the FASTQ file across up to `max_steps` rounds to harvest intermediate bridging reads
+    that extend oriented 5'-FWD and RC(REV)-3' seeds toward each other until they overlap into
+    a continuous amplicon.
+    """
+    if not split_targets or not fastq_path or not os.path.exists(fastq_path):
+        return {}
+
+    os.makedirs(output_dir, exist_ok=True)
+    active = []
+    for t in split_targets[:15]:
+        exp = int(t.get('expected_size') or 0)
+        max_cap = (int(exp * 1.8) if exp > 0 else 1500) + 200
+        active.append({
+            'val_idx': t['val_idx'],
+            'org': t['org'],
+            'clean_org': t['clean_org'],
+            'pair_id': t['pair_id'],
+            'left': t['left_contig'],
+            'right': t['right_contig'],
+            'expected_size': exp,
+            'max_cap': max_cap,
+            'done': False
+        })
+
+    results = {}
+    tip_k = 25
+
+    for step in range(1, max_steps + 1):
+        pending = [a for a in active if not a['done']]
+        if not pending:
+            break
+
+        # Build exact tip k-mer lookup (forward + RC) for active contig tips
+        tip_lookup = defaultdict(list)  # kmer -> list of (idx_in_active, side)
+        for a_idx, a in enumerate(active):
+            if a['done']:
+                continue
+            l_seq = a['left']
+            r_seq = a['right']
+            if len(l_seq) + len(r_seq) > a['max_cap']:
+                a['done'] = True
+                continue
+            if len(l_seq) >= tip_k:
+                lk = l_seq[-tip_k:]
+                if 'N' not in lk:
+                    tip_lookup[lk].append((a_idx, 'L'))
+                    tip_lookup[reverse_complement(lk)].append((a_idx, 'L'))
+            if len(r_seq) >= tip_k:
+                rk = r_seq[:tip_k]
+                if 'N' not in rk:
+                    tip_lookup[rk].append((a_idx, 'R'))
+                    tip_lookup[reverse_complement(rk)].append((a_idx, 'R'))
+
+        if not tip_lookup:
+            break
+
+        tip_kmers = list(tip_lookup.keys())
+        cands = defaultdict(lambda: {'L': [], 'R': []})
+
+        for chunk_res in read_fastq_chunks(fastq_path, chunk_size=20000, limit=max_reads, threads=threads):
+            reads_batch = chunk_res[0] if isinstance(chunk_res, tuple) else chunk_res
+            for _, seq, _, _ in reads_batch:
+                if len(seq) < 50:
+                    continue
+                seq_u = seq.upper()
+                for km in tip_kmers:
+                    if km in seq_u:
+                        for a_idx, side in tip_lookup[km]:
+                            if len(cands[a_idx][side]) < 25:
+                                cands[a_idx][side].append(seq_u)
+
+        any_grew = False
+        for a_idx, a in enumerate(active):
+            if a['done']:
+                continue
+
+            l_contig = a['left']
+            r_contig = a['right']
+
+            # Extend left contig rightward
+            best_l_ext = None
+            best_l_score = (-1, -1)
+            l_ext_seqs = []
+            for cand_seq in cands[a_idx]['L']:
+                for strand_seq in (cand_seq, reverse_complement(cand_seq)):
+                    ov, ident = _find_suffix_prefix_overlap(l_contig, strand_seq, min_overlap=min_overlap, min_ident=min_ident)
+                    ext_len = len(strand_seq) - ov
+                    if ov >= min_overlap and ext_len >= 10:
+                        l_ext_seqs.append((strand_seq, ov, ext_len, ident))
+            if l_ext_seqs:
+                prefix_counts = Counter(x[0][x[1]:x[1] + 20] for x in l_ext_seqs if len(x[0]) >= x[1] + 20)
+                for strand_seq, ov, ext_len, ident in l_ext_seqs:
+                    sup = prefix_counts.get(strand_seq[ov:ov + 20], 1)
+                    sc = (1 if sup >= 2 else 0, ext_len, ov * ident)
+                    if sc > best_l_score:
+                        best_l_score = sc
+                        best_l_ext = l_contig + strand_seq[ov:]
+                if best_l_ext and len(best_l_ext) > len(l_contig):
+                    a['left'] = best_l_ext
+                    any_grew = True
+
+            # Extend right contig leftward
+            best_r_ext = None
+            best_r_score = (-1, -1)
+            r_ext_seqs = []
+            for cand_seq in cands[a_idx]['R']:
+                for strand_seq in (cand_seq, reverse_complement(cand_seq)):
+                    ov, ident = _find_suffix_prefix_overlap(strand_seq, r_contig, min_overlap=min_overlap, min_ident=min_ident)
+                    ext_len = len(strand_seq) - ov
+                    if ov >= min_overlap and ext_len >= 10:
+                        r_ext_seqs.append((strand_seq, ov, ext_len, ident))
+            if r_ext_seqs:
+                suffix_counts = Counter(x[0][max(0, len(x[0]) - x[1] - 20):len(x[0]) - x[1]] for x in r_ext_seqs)
+                for strand_seq, ov, ext_len, ident in r_ext_seqs:
+                    tail_sig = strand_seq[max(0, len(strand_seq) - ov - 20):len(strand_seq) - ov]
+                    sup = suffix_counts.get(tail_sig, 1)
+                    sc = (1 if sup >= 2 else 0, ext_len, ov * ident)
+                    if sc > best_r_score:
+                        best_r_score = sc
+                        best_r_ext = strand_seq[:len(strand_seq) - ov] + r_contig
+                if best_r_ext and len(best_r_ext) > len(r_contig):
+                    a['right'] = best_r_ext
+                    any_grew = True
+
+            # Check if left and right now overlap cleanly
+            ov, ident = _find_suffix_prefix_overlap(a['left'], a['right'], min_overlap=min_overlap, min_ident=min_ident)
+            if ov >= min_overlap:
+                merged = a['left'] + a['right'][ov:]
+                if _is_plausible_amplicon_len(len(merged), a['expected_size']):
+                    out_name = f"{prefix}_{a['clean_org']}_reconstructed_amplicon.fasta"
+                    out_path = os.path.join(output_dir, out_name)
+                    with open(out_path, 'w', encoding='utf-8') as out_f:
+                        out_f.write(
+                            f">{prefix}_{a['clean_org']}_split_bridged len={len(merged)} "
+                            f"steps={step} pair={a['pair_id']}\n{merged}\n"
+                        )
+                    dl_dir = r"C:\Users\internet\Downloads"
+                    try:
+                        if os.path.exists(dl_dir):
+                            shutil.copy2(out_path, os.path.join(dl_dir, out_name))
+                    except Exception:
+                        pass
+                    results[a['val_idx']] = {
+                        'reconstructed': True,
+                        'contig_rel': out_name,
+                        'contig_path': out_path,
+                        'contig_len': len(merged),
+                        'contig_seq': merged,
+                        'method': f"Split Primer-Walking ({step} Schritte)",
+                        'overlap_bp': ov,
+                        'overlap_ident': round(ident * 100.0, 1),
+                        'bridge_steps': step,
+                        'pair_id': a['pair_id']
+                    }
+                    a['done'] = True
+                    print(
+                        f"  [🧬] [{a['org']}] Split-Amplikon via Primer-Walking ueberbrueckt "
+                        f"({len(merged)} bp in {step} Schritten, Overlap {ov} bp, {ident*100:.1f}% Id)"
+                    )
+
+        if not any_grew:
+            break
+
+    return results
+
+
 def assemble_candidate_reads(cand_fastq_path, prefix, clean_org, output_dir, bam_path=None, ref_path=None, threads=4, minimap2_bin=None, samtools_bin=None):
     """
     Performs micro-assembly and consensus reconstruction from candidate reads:
@@ -1341,6 +1751,8 @@ def run_local_blast_verification(validations, output_dir, prefix, blast_db="/mnt
         for qid, idx, org, seq in queries:
             if qid in top_hits:
                 hit = top_hits[qid]
+                qcov = min(100.0, (hit['length'] / len(seq)) * 100.0) if len(seq) > 0 else 0.0
+                hit['qcov'] = round(qcov, 1)
                 clean_title = re.sub(r'^(gi\|\d+\|[a-z]+\|[\w\.]+\|\s*)', '', hit['stitle'])
                 validations[idx]['local_blast_hit'] = f"{clean_title[:55]} ({hit['pident']}% Id, E={hit['evalue']})"
                 validations[idx]['local_blast_raw'] = hit
@@ -1394,6 +1806,14 @@ def run_local_blast_verification(validations, output_dir, prefix, blast_db="/mnt
                     elif 'cmv' in org_clean and ('cytomegalo' in title_lower or 'hhv-5' in title_lower or 'hhv5' in title_lower):
                         genus_confirmed = True
                         confirm_level = "Spezies-Bestaetigt (CMV)"
+
+                # Chimaeren-Schutz für rekonstruierte Split-Amplikons
+                if validations[idx].get('is_split_reconstructed', False):
+                    if qcov < 85.0 or hit['pident'] < 90.0:
+                        genus_confirmed = False
+                        confirm_level = f"Verworfen (Chimaeren-Verdacht: QCov {qcov:.0f}% / Id {hit['pident']:.1f}%)"
+                    elif genus_confirmed:
+                        confirm_level += f" (Split-Amplikon QCov {qcov:.0f}%)"
 
                 validations[idx]['genus_confirmed'] = genus_confirmed
                 validations[idx]['confirm_level'] = confirm_level
@@ -1695,6 +2115,9 @@ def aggregate_clinical_findings(primer_stats, validations=None, dark_matter_disc
         high_qual_count = v_info.get('high_qual_count', 0)
         avg_mapq = v_info.get('avg_mapq', 0.0)
         contig_len = v_info.get('contig_len', 0)
+        v_split = v_info.get('split_metrics') or compute_split_hit_metrics(grp['total_fwd'], grp['total_rev'])
+        is_split_rec = v_info.get('is_split_reconstructed', False)
+        split_rec_info = v_info.get('split_reconstruction_info', {})
 
         is_contam = is_likely_contaminant(org, blast_hit)
 
@@ -1710,13 +2133,26 @@ def aggregate_clinical_findings(primer_stats, validations=None, dark_matter_disc
             score += 15
             score_breakdown.append(f"Single-Locus ({active_genes[0]}): +15%")
 
-        # 2. Both Fwd & Rev match
+        # 2. Both Fwd & Rev match / Split-Quotient / Split-Reconstruction
         if grp['total_both'] >= 5:
             score += 25
             score_breakdown.append(f"Beidseitige Koinzidenz ({grp['total_both']} Reads): +25%")
         elif grp['total_both'] > 0:
             score += 15
             score_breakdown.append(f"Beidseitige Koinzidenz ({grp['total_both']} Reads): +15%")
+        elif is_split_rec:
+            score += 18
+            score_breakdown.append(f"Split-Amplikon rekonstruiert ({contig_len} bp, {split_rec_info.get('method', 'Split')}): +18%")
+        elif grp['total_fwd'] > 0 and grp['total_rev'] > 0:
+            if v_split['mate_pairs'] > 0:
+                score += 15
+                score_breakdown.append(f"Paired-End Mate-Koinzidenz ({v_split['mate_pairs']} Paare, Q_bal={v_split['balance_q']:.2f}): +15%")
+            elif v_split['balance_q'] >= 0.35 and v_split['harmonic_depth'] >= 2.0:
+                score += 12
+                score_breakdown.append(f"Split FWD/REV balanciert (Q_bal={v_split['balance_q']:.2f}, Tiefe {v_split['harmonic_depth']:.1f}): +12%")
+            else:
+                score += 8
+                score_breakdown.append(f"Getrennte FWD+REV Reads (Q_bal={v_split['balance_q']:.2f}, Tiefe {v_split['harmonic_depth']:.1f}): +8%")
         elif grp['total_fwd'] > 0 or grp['total_rev'] > 0:
             score += 5
             score_breakdown.append(f"Einseitige Reads: +5%")
@@ -1790,6 +2226,9 @@ def aggregate_clinical_findings(primer_stats, validations=None, dark_matter_disc
             'blast_genus': v_info.get('genus', classify_primer_taxa(org, "")[0]),
             'blast_raw': v_info.get('local_blast_raw', {}),
             'local_blast_query_seq': v_info.get('local_blast_query_seq', '') if v_info.get('genus_confirmed', False) else '',
+            'split_metrics': v_split,
+            'is_split_reconstructed': is_split_rec,
+            'split_reconstruction_info': split_rec_info,
             'rep_seq': v_info.get('rep_seq', ''),
             'contig_seq': v_info.get('contig_seq', '')
         })
@@ -1798,7 +2237,7 @@ def aggregate_clinical_findings(primer_stats, validations=None, dark_matter_disc
     clinical_findings.sort(key=lambda x: (status_order.get(x['status'], 9), -x['evidence_score'], -x['total_reads']))
     return clinical_findings
 
-def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enable_assembly=True, enable_local_blast=True, blast_db="/mnt/blast_db/nt"):
+def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enable_assembly=True, enable_local_blast=True, blast_db="/mnt/blast_db/nt", bridge_amplicons=False, max_reads=None):
     """
     Validates candidate organisms that have:
     - ONLY_FORWARD > 0 and ONLY_REVERSE > 0 (split reads in separate sequences)
@@ -1857,6 +2296,7 @@ def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enab
         print("[!] Hinweis: 'minimap2' nicht im Systempfad gefunden. Kandidaten-Reads werden für manuelles Mapping/BLAST extrahiert.")
 
     validations = []
+    pending_bridge_targets = []
 
     for org, trigger_type, st in candidates:
         clean_org = re.sub(r'[^a-zA-Z0-9_-]', '_', org)[:30]
@@ -1892,8 +2332,14 @@ def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enab
         top_rname = "N/A"
         bam_rel = None
 
+        split_metrics = compute_split_hit_metrics(st['ONLY_FORWARD'], st['ONLY_REVERSE'], reads_info=reads_info)
+
         if trigger_type == 'split':
-            trigger_desc = f"Getrennte Reads (FWD: {st['ONLY_FORWARD']}, REV: {st['ONLY_REVERSE']}, BOTH: 0)"
+            mate_note = f", {split_metrics['mate_pairs']} Mates" if split_metrics['mate_pairs'] > 0 else ""
+            trigger_desc = (
+                f"Getrennte Reads (FWD: {st['ONLY_FORWARD']}, REV: {st['ONLY_REVERSE']}, BOTH: 0"
+                f" | Q_bal={split_metrics['balance_q']:.2f}, Tiefe={split_metrics['harmonic_depth']:.1f}{mate_note})"
+            )
             badge_trigger = "badge-genus"
         elif trigger_type == 'both':
             trigger_desc = f"FWD & REV Koinzidenz ({st['BOTH']} Reads)"
@@ -1983,9 +2429,61 @@ def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enab
                 verdict_badge = "badge-rev"
                 print(f"  [!] [{org}] Fehler bei minimap2: {e}")
 
-        # Automatic Micro-Assembly & Consensus for candidate reads >= 5
+        # Stufe A: Direkte Split-Amplikon-Rekonstruktion via Overlap (ab 1x FWD + 1x REV)
         assembly_info = {'contig_rel': None, 'contig_path': None, 'contig_len': 0, 'contig_seq': '', 'method': 'N/A'}
-        if enable_assembly and len(unique_reads) >= 5:
+        is_split_reconstructed = False
+        split_reconstruction_info = {}
+        bridge_seed = None
+
+        if enable_assembly and trigger_type == 'split':
+            for pid in sorted(st['pairs']):
+                p_st = primer_stats.get(pid, {})
+                if p_st.get('ONLY_FORWARD', 0) > 0 and p_st.get('ONLY_REVERSE', 0) > 0:
+                    rec_info = reconstruct_direct_overlap_amplicon(
+                        reads_info=reads_info,
+                        pair_id=pid,
+                        fwd_seq=p_st.get('Forward', ''),
+                        rev_seq=p_st.get('Reverse', ''),
+                        expected_size=p_st.get('AmpliconSize', 0)
+                    )
+                    if rec_info.get('reconstructed'):
+                        rec_name = f"{prefix}_{clean_org}_reconstructed_amplicon.fasta"
+                        rec_path = os.path.join(output_dir, rec_name)
+                        with open(rec_path, 'w', encoding='utf-8') as out_f:
+                            out_f.write(
+                                f">{prefix}_{clean_org}_split_direct len={rec_info['amplicon_len']} "
+                                f"overlap={rec_info['overlap_bp']}bp ident={rec_info['overlap_ident']}% pair={pid}\n"
+                                f"{rec_info['amplicon_seq']}\n"
+                            )
+                        dl_dir = r"C:\Users\internet\Downloads"
+                        try:
+                            if os.path.exists(dl_dir):
+                                shutil.copy2(rec_path, os.path.join(dl_dir, rec_name))
+                        except Exception:
+                            pass
+                        assembly_info = {
+                            'contig_rel': rec_name,
+                            'contig_path': rec_path,
+                            'contig_len': rec_info['amplicon_len'],
+                            'contig_seq': rec_info['amplicon_seq'],
+                            'method': rec_info['method']
+                        }
+                        is_split_reconstructed = True
+                        split_reconstruction_info = rec_info
+                        print(
+                            f"  [🧬] [{org}] Split-Amplikon direkt rekonstruiert "
+                            f"({rec_info['amplicon_len']} bp, Overlap {rec_info['overlap_bp']} bp, {rec_info['overlap_ident']}% Id)"
+                        )
+                        break
+                    elif bridge_amplicons and bridge_seed is None:
+                        o_fwd, o_rev = _orient_split_reads(
+                            reads_info, pid, p_st.get('Forward', ''), p_st.get('Reverse', '')
+                        )
+                        if o_fwd and o_rev:
+                            bridge_seed = (pid, o_fwd[0], o_rev[0], p_st.get('AmpliconSize', 0))
+
+        # Automatic Micro-Assembly & Consensus for candidate reads >= 5 (if not already reconstructed by Stufe A)
+        if enable_assembly and len(unique_reads) >= 5 and not is_split_reconstructed:
             assembly_info = assemble_candidate_reads(
                 cand_fastq_path=cand_fastq_path,
                 prefix=prefix,
@@ -2021,8 +2519,44 @@ def run_minimap2_validation(results, ref_dirs=None, threads=4, min_mapq=20, enab
             'assembly_method': assembly_info['method'],
             'verdict': verdict,
             'verdict_badge': verdict_badge,
-            'rep_seq': rep_seq
+            'rep_seq': rep_seq,
+            'split_metrics': split_metrics,
+            'is_split_reconstructed': is_split_reconstructed,
+            'split_reconstruction_info': split_reconstruction_info
         })
+
+        if bridge_seed and not is_split_reconstructed:
+            b_pid, b_left, b_right, b_exp = bridge_seed
+            pending_bridge_targets.append({
+                'val_idx': len(validations) - 1,
+                'org': org,
+                'clean_org': clean_org,
+                'pair_id': b_pid,
+                'left_contig': b_left,
+                'right_contig': b_right,
+                'expected_size': b_exp,
+                'split_score': split_metrics['split_score']
+            })
+
+    # Stufe B: Optional Iterative Primer-Walking (--bridge-amplicons) for non-overlapping long split amplicons
+    if enable_assembly and bridge_amplicons and pending_bridge_targets and fastq_path and os.path.exists(fastq_path):
+        pending_bridge_targets.sort(key=lambda x: x['split_score'], reverse=True)
+        print(f"\n[*] Stufe B (Primer-Walking): Versuche Bruecken-Rekonstruktion fuer {min(len(pending_bridge_targets), 15)} Split-Kandidaten...")
+        bridged_map = bridge_split_amplicons_from_fastq(
+            split_targets=pending_bridge_targets[:15],
+            fastq_path=fastq_path,
+            output_dir=output_dir,
+            prefix=prefix,
+            threads=threads,
+            max_reads=max_reads
+        )
+        for val_idx, b_info in bridged_map.items():
+            validations[val_idx]['contig_rel'] = b_info['contig_rel']
+            validations[val_idx]['contig_len'] = b_info['contig_len']
+            validations[val_idx]['contig_seq'] = b_info['contig_seq']
+            validations[val_idx]['assembly_method'] = b_info['method']
+            validations[val_idx]['is_split_reconstructed'] = True
+            validations[val_idx]['split_reconstruction_info'] = b_info
 
     # Run batch local BLASTn verification against /mnt/blast_db/nt if available
     if enable_local_blast and validations:
@@ -2608,6 +3142,17 @@ def generate_html_dashboard(results, dashboard_path):
                 </tr>
                 '''
 
+        split_badge_html = ""
+        if c["total_both"] == 0 and c["total_fwd"] > 0 and c["total_rev"] > 0:
+            sm = c.get("split_metrics") or compute_split_hit_metrics(c["total_fwd"], c["total_rev"])
+            mate_txt = f", {sm['mate_pairs']} Mates" if sm.get("mate_pairs", 0) > 0 else ""
+            split_badge_html = f'<div style="font-size:10px; color:#fbbf24; margin-top:2px;">Split-Q: {sm["balance_q"]:.2f} (Tiefe {sm["harmonic_depth"]:.1f}{mate_txt})</div>'
+
+        split_rec_html = ""
+        if c.get("is_split_reconstructed"):
+            rec_m = c.get("split_reconstruction_info", {}).get("method", "Split-Rekonstruktion")
+            split_rec_html = f'<div style="color:#34d399; font-size:10.5px; font-weight:600; margin-top:2px;">🧬 {rec_m}: {c["contig_len"]} bp</div>'
+
         clinical_rows_html += f'''
         <tr class="clinical-row {is_contam_row} status-{status} tier-{tier_clean}" id="{row_id}" style="border-bottom: 1px solid var(--card-border);">
             <td>
@@ -2624,6 +3169,7 @@ def generate_html_dashboard(results, dashboard_path):
             <td>
                 <strong style="font-size:14px; color:#38bdf8;">{c["total_reads"]:,}</strong>
                 <div style="font-size:10px; color:#94a3b8;">(Both: {c["total_both"]}, Fwd: {c["total_fwd"]}, Rev: {c["total_rev"]})</div>
+                {split_badge_html}
             </td>
             <td style="min-width:140px;">
                 <div style="display:flex; justify-content:space-between; font-size:11px; margin-bottom:3px;">
@@ -2636,6 +3182,7 @@ def generate_html_dashboard(results, dashboard_path):
             </td>
             <td style="font-size:12px;">
                 <div style="color:#cbd5e1; font-weight:600;">{c["minimap2_info"]}</div>
+                {split_rec_html}
                 <div style="color:#94a3b8; font-size:11px; margin-top:2px;">{c["blast_info"][:55]}</div>
             </td>
             <td class="no-print-col">
@@ -2767,6 +3314,11 @@ def generate_html_dashboard(results, dashboard_path):
             tier_clean = '0' if '0' in tier else ('1' if '1' in tier else ('2' if '2' in tier else '3'))
             tier_badge_class = 'badge-tier0' if tier_clean == '0' else ('badge-tier1' if tier_clean == '1' else ('badge-tier2' if tier_clean == '2' else 'badge-tier3'))
             target_gene = stats.get('TargetGene', infer_target_gene(pair_id))
+            if stats['BOTH'] == 0 and stats['ONLY_FORWARD'] > 0 and stats['ONLY_REVERSE'] > 0:
+                pm_split = compute_split_hit_metrics(stats['ONLY_FORWARD'], stats['ONLY_REVERSE'])
+                dist_cell_html = f'<span class="badge badge-genus" title="Split-Balance Q_bal={pm_split["balance_q"]:.2f}, Harmonische Tiefe={pm_split["harmonic_depth"]:.1f}">Split-Q {pm_split["balance_q"]:.2f}</span>'
+            else:
+                dist_cell_html = f"{mean_dist} bp"
 
             table_rows_html += f'''
             <tr class="primer-row tier-{tier_clean}">
@@ -2780,7 +3332,7 @@ def generate_html_dashboard(results, dashboard_path):
                 <td><span class="badge badge-both">{stats["BOTH"]}</span></td>
                 <td><span class="badge badge-fwd">{stats["ONLY_FORWARD"]}</span></td>
                 <td><span class="badge badge-rev">{stats["ONLY_REVERSE"]}</span></td>
-                <td>{mean_dist} bp</td>
+                <td>{dist_cell_html}</td>
                 <td class="no-print-col">
                     <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                         {amp_blast_btn}
@@ -4239,6 +4791,8 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
             else:
                 local_blast_html = '<span style="color:var(--text-secondary); font-size:11px;">Nicht ausgeführt / Keine nt-DB</span>'
 
+            split_rec_badge = f'<div style="margin-top:3px;"><span class="badge badge-both" style="font-size:10px;">🧬 Split-Rekonst. ({v.get("contig_len", 0)} bp)</span></div>' if v.get("is_split_reconstructed") else ""
+
             s_m_rows += f"""
             <tr>
                 <td><code>{v['sample_name']}</code></td>
@@ -4247,7 +4801,7 @@ def generate_summary_html_dashboard(all_sample_results, overview_dashboard_path)
                 <td><code>{v['ref_file']}</code></td>
                 <td><span class="badge badge-both">{v['mapped_count']} / {v['num_candidates']} Reads</span> <span style="font-size:11px; color:var(--text-secondary);">({v['high_qual_count']} mit MAPQ &ge; 20)</span></td>
                 <td><strong>{v['covered_bp']:,} bp</strong> <span style="font-size:11px; color:var(--text-secondary);">({v['top_rname']})</span></td>
-                <td><span class="badge {v['verdict_badge']}" style="font-weight:700;">{v['verdict']}</span></td>
+                <td><span class="badge {v['verdict_badge']}" style="font-weight:700;">{v['verdict']}</span>{split_rec_badge}</td>
                 <td>{local_blast_html}</td>
                 <td class="no-print-col">
                     <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
@@ -6577,6 +7131,7 @@ BEISPIELE & PRAXIS-WORKFLOWS (COMMAND LINE GUIDE)
 FLAG-ERKLÄRUNGEN:
   -a, --all              Testet ALLE 758 Assays in der Datenbank (kein Filter)
   --pan-scan             Aktiviert Vollgenom-Mapping via minimap2 gegen 340+ Referenzgenome
+  --bridge-amplicons     Rekonstruiert lange Split-Amplikons (300-1000 bp) per Primer-Walking
   -gs, --hierarchical    2-Stufen-Modus: Erst Genus-Marker prüfen, nur bei Hit Spezies testen
   -g, --genus            Nur Genus-Screening-Primer testen
   --discover-unknown     De-novo Assembly & lokaler BLASTn unzugeordneter Reads (Standard: an)
@@ -6635,6 +7190,8 @@ FLAG-ERKLÄRUNGEN:
                         help="Deaktiviert das automatische minimap2 Referenz-Mapping von Verdachtsfällen")
     parser.add_argument("--no-assembly", action="store_true",
                         help="Deaktiviert das automatische De-novo- und Konsensus-Micro-Assembly für Kandidaten-Reads (Standard: aktiv ab >= 5 Reads)")
+    parser.add_argument("--bridge-amplicons", action="store_true", default=False,
+                        help="Aktiviert iteratives Primer-Walking (Stufe B) über die FASTQ-Datei, um auch lange getrennte FWD/REV-Amplikons (300-1000 bp) vollständig zusammenzubauen.")
     parser.add_argument("--blast-db", default="/mnt/blast_db/nt",
                         help="Pfad zur lokalen NCBI BLAST nt-Datenbank für automatische Validierung (Standard: /mnt/blast_db/nt)")
     parser.add_argument("--no-local-blast", action="store_true",
@@ -6922,7 +7479,9 @@ FLAG-ERKLÄRUNGEN:
                 min_mapq=args.min_mapq,
                 enable_assembly=not args.no_assembly,
                 enable_local_blast=not args.no_local_blast,
-                blast_db=args.blast_db
+                blast_db=args.blast_db,
+                bridge_amplicons=getattr(args, 'bridge_amplicons', False),
+                max_reads=args.max_reads
             )
         else:
             results['minimap2_validations'] = []
