@@ -324,9 +324,43 @@ def infer_target_gene(pair_id):
             return g.upper()
     return 'Marker'
 
-def load_primers_from_csv(csv_path):
-    """Loads primers from CSV/TSV file or qPrimerDB export files. Supports both 4-column and 8-column schema."""
+def _parse_genus_filter(genus_filter):
+    """Parses comma-separated genus filter tokens into precompiled (lower_term, regex) pairs."""
+    if not genus_filter:
+        return []
+    terms = []
+    for tok in str(genus_filter).split(','):
+        t = tok.strip().lower()
+        if t:
+            pat = re.compile(r'(?:^|[\s_/,(])' + re.escape(t) + r'(?:$|[\s_/,)])', re.I)
+            terms.append((t, pat))
+    return terms
+
+
+def _matches_genus_filter(org_name, pair_id, filter_terms):
+    """Checks whether a primer row matches at least one genus/taxon filter term."""
+    if not filter_terms:
+        return True
+    org_l = str(org_name).strip().lower()
+    pid_l = str(pair_id).strip().lower()
+    genus, _ = classify_primer_taxa(org_name, pair_id)
+    genus_l = genus.lower()
+    for t, pat in filter_terms:
+        if t == genus_l or org_l.startswith(t) or pat.search(org_l) or pat.search(pid_l):
+            return True
+    return False
+
+
+def load_primers_from_csv(csv_path, genus_filter=None):
+    """
+    Loads primers from CSV/TSV file or qPrimerDB export files.
+    Supports both headerless 4-column (all_primers_db_uniq.csv) and 8-column headered schemas.
+    When genus_filter is provided (e.g. 'Babesia' or 'Babesia,Borrelia'), streams and pre-filters
+    rows during load for multi-gigabyte databases with minimal RAM and latency.
+    """
     primers = []
+    filter_terms = _parse_genus_filter(genus_filter)
+
     if not os.path.exists(csv_path):
         fallbacks = [
             csv_path,
@@ -342,63 +376,111 @@ def load_primers_from_csv(csv_path):
                 break
         if not found:
             print(f"[!] Warning: Primer file '{csv_path}' not found. Loading default database.")
-            return load_default_primer_database()
+            default_primers = load_default_primer_database()
+            if filter_terms:
+                return [p for p in default_primers if _matches_genus_filter(p['Organism'], p['PrimerPairID'], filter_terms)]
+            return default_primers
 
     if csv_path.endswith('.zip') or csv_path.endswith('.gz'):
-        return load_primers_from_archive(csv_path)
+        loaded = load_primers_from_archive(csv_path)
+        if filter_terms:
+            return [p for p in loaded if _matches_genus_filter(p['Organism'], p['PrimerPairID'], filter_terms)]
+        return loaded
+
+    dna_re = re.compile(r'^[ATCGURYKMSWBDHVN]{10,}$', re.I)
 
     with open(csv_path, 'r', encoding='utf-8', errors='ignore') as f:
-        reader = csv.reader(f)
-        header = next(reader, None)
-        if not header:
-            return load_default_primer_database()
+        first_line = ''
+        for raw in f:
+            if raw.strip():
+                first_line = raw
+                break
+        if not first_line:
+            return [] if filter_terms else load_default_primer_database()
 
-        header_lower = [h.lower() for h in header]
-        
+        first_row = next(csv.reader([first_line]))
+        header_lower = [h.strip().lower() for h in first_row]
+
         fwd_idx, rev_idx, name_idx, id_idx = -1, -1, -1, -1
         tier_idx, gene_idx, amp_idx, ref_idx = -1, -1, -1, -1
         for idx, col in enumerate(header_lower):
-            if any(k in col for k in ['forward', 'fwd', 'f_primer', 'primer_f']):
+            if any(k in col for k in ['forward', 'fwd', 'f_primer', 'primer_f']) and fwd_idx == -1:
                 fwd_idx = idx
-            elif any(k in col for k in ['reverse', 'rev', 'r_primer', 'primer_r']):
+            elif any(k in col for k in ['reverse', 'rev', 'r_primer', 'primer_r']) and rev_idx == -1:
                 rev_idx = idx
-            elif any(k in col for k in ['orgname', 'organism', 'species', 'name', 'target']):
-                name_idx = idx
-            elif any(k in col for k in ['orgkey', 'id', 'key', 'pair', 'pairid']):
-                id_idx = idx
-            elif any(k in col for k in ['tier', 'level', 'priority', 'stuf']):
+            elif any(k in col for k in ['tier', 'level', 'priority', 'stuf']) and tier_idx == -1:
                 tier_idx = idx
-            elif any(k in col for k in ['gene', 'targetgene', 'target_gene', 'locus']):
+            elif any(k in col for k in ['gene', 'targetgene', 'target_gene', 'locus']) and gene_idx == -1:
                 gene_idx = idx
-            elif any(k in col for k in ['size', 'length', 'amp', 'amplicon']):
+            elif any(k in col for k in ['size', 'length', 'amp', 'amplicon']) and amp_idx == -1:
                 amp_idx = idx
-            elif any(k in col for k in ['ref', 'reference', 'pmid', 'pmc', 'pubmed', 'source']):
+            elif any(k in col for k in ['ref', 'reference', 'pmid', 'pmc', 'pubmed', 'source']) and ref_idx == -1:
                 ref_idx = idx
+            elif any(k in col for k in ['orgkey', 'pairid', 'pair_id', 'id', 'key', 'pair']) and id_idx == -1:
+                id_idx = idx
+            elif any(k in col for k in ['orgname', 'organism', 'species', 'name', 'target']) and name_idx == -1:
+                name_idx = idx
 
-        if fwd_idx != -1 and rev_idx != -1:
-            for i, row in enumerate(reader):
-                if len(row) > max(fwd_idx, rev_idx):
-                    fwd_seq = row[fwd_idx].strip()
-                    rev_seq = row[rev_idx].strip()
-                    if fwd_seq and rev_seq:
-                        org_name = row[name_idx].strip() if name_idx != -1 and name_idx < len(row) else f"Target_{i+1}"
-                        pair_id = row[id_idx].strip() if id_idx != -1 and id_idx < len(row) else f"Pair_{i+1}"
-                        tier = row[tier_idx].strip() if tier_idx != -1 and tier_idx < len(row) and row[tier_idx].strip() else infer_tier(org_name, pair_id)
-                        gene = row[gene_idx].strip() if gene_idx != -1 and gene_idx < len(row) and row[gene_idx].strip() else infer_target_gene(pair_id)
-                        size = int(row[amp_idx].strip()) if amp_idx != -1 and amp_idx < len(row) and row[amp_idx].strip().isdigit() else 0
-                        ref = row[ref_idx].strip() if ref_idx != -1 and ref_idx < len(row) and row[ref_idx].strip() else 'Curated'
-                        primers.append({
-                            'Organism': org_name,
-                            'PrimerPairID': pair_id,
-                            'Forward': fwd_seq,
-                            'Reverse': rev_seq,
-                            'Tier': tier,
-                            'TargetGene': gene,
-                            'AmpliconSize': size,
-                            'Reference': ref
-                        })
+        has_header = (fwd_idx != -1 and rev_idx != -1)
+        is_headerless_4col = (
+            not has_header
+            and len(first_row) >= 4
+            and dna_re.match(first_row[2].strip())
+            and dna_re.match(first_row[3].strip())
+        )
+        if is_headerless_4col:
+            name_idx, id_idx, fwd_idx, rev_idx = 0, 1, 2, 3
+
+        def _maybe_add_row(row, row_num):
+            if len(row) <= max(fwd_idx, rev_idx):
+                return
+            fwd_seq = row[fwd_idx].strip()
+            rev_seq = row[rev_idx].strip()
+            if not (fwd_seq and rev_seq):
+                return
+            org_name = row[name_idx].strip() if name_idx != -1 and name_idx < len(row) else f"Target_{row_num}"
+            pair_id = row[id_idx].strip() if id_idx != -1 and id_idx < len(row) else f"Pair_{row_num}"
+            if filter_terms and not _matches_genus_filter(org_name, pair_id, filter_terms):
+                return
+            tier = row[tier_idx].strip() if tier_idx != -1 and tier_idx < len(row) and row[tier_idx].strip() else infer_tier(org_name, pair_id)
+            gene = row[gene_idx].strip() if gene_idx != -1 and gene_idx < len(row) and row[gene_idx].strip() else infer_target_gene(pair_id)
+            size = int(row[amp_idx].strip()) if amp_idx != -1 and amp_idx < len(row) and row[amp_idx].strip().isdigit() else 0
+            ref = row[ref_idx].strip() if ref_idx != -1 and ref_idx < len(row) and row[ref_idx].strip() else ('qPrimerDB/Uniq' if is_headerless_4col else 'Curated')
+            primers.append({
+                'Organism': org_name,
+                'PrimerPairID': pair_id,
+                'Forward': fwd_seq,
+                'Reverse': rev_seq,
+                'Tier': tier,
+                'TargetGene': gene,
+                'AmpliconSize': size,
+                'Reference': ref
+            })
+
+        if has_header or is_headerless_4col:
+            if is_headerless_4col:
+                _maybe_add_row(first_row, 1)
+
+            for i, raw_line in enumerate(f, start=2):
+                if not raw_line.strip():
+                    continue
+                if filter_terms:
+                    raw_l = raw_line.lower()
+                    if not any(ft in raw_l for ft, _ in filter_terms):
+                        continue
+                row = raw_line.rstrip('\r\n').split(',') if '"' not in raw_line else next(csv.reader([raw_line]))
+                _maybe_add_row(row, i)
+
+            if filter_terms:
+                if not primers:
+                    print(f"[!] Hinweis: Keine Primer für Genus-Filter '{genus_filter}' in '{csv_path}' gefunden.")
+                return primers
             if primers:
                 return primers
+
+    if filter_terms:
+        print(f"[!] Hinweis: Keine Primer für Genus-Filter '{genus_filter}' in '{csv_path}' gefunden.")
+        return []
 
     default_db = load_default_primer_database()
     for d in default_db:
@@ -531,18 +613,32 @@ def run_cdhit_est(fastq_path, identity=0.99, cdhit_exec="cd-hit-est"):
 # ==============================================================================
 _worker_compiled_primers = []
 _worker_sample_prefix = "sample"
+_worker_use_seed_index = False
+_worker_seed_index = {}
+_worker_always_check_idxs = ()
 
 def _worker_init(primers, max_mismatches, sample_prefix="sample"):
-    """Initializes worker process: compiles regex & dual seeds once per worker in memory."""
-    global _worker_compiled_primers, _worker_sample_prefix
+    """Initializes worker process: compiles regex & dual seeds (plus 8-mer inverted index for >800 primers)."""
+    global _worker_compiled_primers, _worker_sample_prefix, _worker_use_seed_index, _worker_seed_index, _worker_always_check_idxs
     _worker_sample_prefix = sample_prefix
     _worker_compiled_primers = []
-    for p in primers:
+    n_primers = len(primers)
+    _worker_use_seed_index = n_primers > 800
+    lazy_regex = n_primers > 1500
+    tmp_seed_idx = defaultdict(list) if _worker_use_seed_index else None
+    always_check = []
+
+    for cp_idx, p in enumerate(primers):
         fwd_seq = p['Forward']
         rev_seq = p['Reverse']
         fwd_rc = reverse_complement(fwd_seq)
         rev_rc = reverse_complement(rev_seq)
         genus, is_genus = classify_primer_taxa(p['Organism'], p['PrimerPairID'])
+
+        f_seeds = get_exact_seeds(fwd_seq, k=8)
+        r_seeds = get_exact_seeds(rev_seq, k=8)
+        frc_seeds = get_exact_seeds(fwd_rc, k=8)
+        rrc_seeds = get_exact_seeds(rev_rc, k=8)
 
         _worker_compiled_primers.append({
             'info': p,
@@ -552,19 +648,40 @@ def _worker_init(primers, max_mismatches, sample_prefix="sample"):
             'is_genus': is_genus,
             'fwd_seq': fwd_seq,
             'rev_seq': rev_seq,
-            'fwd_regex': iupac_to_regex(fwd_seq, max_mismatches),
-            'rev_regex': iupac_to_regex(rev_seq, max_mismatches),
-            'fwd_rc_regex': iupac_to_regex(fwd_rc, max_mismatches),
-            'rev_rc_regex': iupac_to_regex(rev_rc, max_mismatches),
-            'fwd_seeds': get_exact_seeds(fwd_seq, k=8),
-            'rev_seeds': get_exact_seeds(rev_seq, k=8),
-            'fwd_rc_seeds': get_exact_seeds(fwd_rc, k=8),
-            'rev_rc_seeds': get_exact_seeds(rev_rc, k=8),
+            'fwd_rc_seq': fwd_rc,
+            'rev_rc_seq': rev_rc,
+            'max_mismatches': max_mismatches,
+            'fwd_regex': None if lazy_regex else iupac_to_regex(fwd_seq, max_mismatches),
+            'rev_regex': None if lazy_regex else iupac_to_regex(rev_seq, max_mismatches),
+            'fwd_rc_regex': None if lazy_regex else iupac_to_regex(fwd_rc, max_mismatches),
+            'rev_rc_regex': None if lazy_regex else iupac_to_regex(rev_rc, max_mismatches),
+            'fwd_seeds': f_seeds,
+            'rev_seeds': r_seeds,
+            'fwd_rc_seeds': frc_seeds,
+            'rev_rc_seeds': rrc_seeds,
         })
+
+        if _worker_use_seed_index:
+            has_short = False
+            for slist in (f_seeds, r_seeds, frc_seeds, rrc_seeds):
+                for s in slist:
+                    if len(s) == 8:
+                        tmp_seed_idx[s].append(cp_idx)
+                    else:
+                        has_short = True
+            if has_short:
+                always_check.append(cp_idx)
+
+    if _worker_use_seed_index:
+        _worker_seed_index = {k: tuple(dict.fromkeys(v)) for k, v in tmp_seed_idx.items()}
+        _worker_always_check_idxs = tuple(always_check)
+    else:
+        _worker_seed_index = {}
+        _worker_always_check_idxs = ()
 
 def _worker_process_chunk(chunk_data):
     """Processes a chunk of reads with Single-Primer Anchor Extension & Dark Matter sampling."""
-    global _worker_compiled_primers, _worker_sample_prefix
+    global _worker_compiled_primers, _worker_sample_prefix, _worker_use_seed_index, _worker_seed_index, _worker_always_check_idxs
     if isinstance(chunk_data, tuple) and len(chunk_data) == 2 and isinstance(chunk_data[0], list):
         reads_chunk, frac = chunk_data
     else:
@@ -581,20 +698,40 @@ def _worker_process_chunk(chunk_data):
         read_has_both = False
         read_had_any_primer = False
 
-        for cp in _worker_compiled_primers:
+        if _worker_use_seed_index:
+            cand_set = set(_worker_always_check_idxs)
+            idx_get = _worker_seed_index.get
+            seq_len = len(seq_upper)
+            for k_i in range(seq_len - 7):
+                hits = idx_get(seq_upper[k_i:k_i + 8])
+                if hits:
+                    cand_set.update(hits)
+            cp_iter = (_worker_compiled_primers[ci] for ci in sorted(cand_set))
+        else:
+            cp_iter = _worker_compiled_primers
+
+        for cp in cp_iter:
             pair_id = cp['pair_id']
             fwd_pos = []
             rev_pos = []
 
-            # Fast k-mer seeds check (dual 8-mer seeds)
+            # Fast k-mer seeds check (dual 8-mer seeds) with optional lazy regex compilation
             if any(s in seq_upper for s in cp['fwd_seeds']):
+                if cp['fwd_regex'] is None:
+                    cp['fwd_regex'] = iupac_to_regex(cp['fwd_seq'], cp['max_mismatches'])
                 fwd_pos.extend([(m.start(), m.end()) for m in cp['fwd_regex'].finditer(seq_upper)])
             if any(s in seq_upper for s in cp['fwd_rc_seeds']):
+                if cp['fwd_rc_regex'] is None:
+                    cp['fwd_rc_regex'] = iupac_to_regex(cp['fwd_rc_seq'], cp['max_mismatches'])
                 fwd_pos.extend([(m.start(), m.end()) for m in cp['fwd_rc_regex'].finditer(seq_upper)])
 
             if any(s in seq_upper for s in cp['rev_seeds']):
+                if cp['rev_regex'] is None:
+                    cp['rev_regex'] = iupac_to_regex(cp['rev_seq'], cp['max_mismatches'])
                 rev_pos.extend([(m.start(), m.end()) for m in cp['rev_regex'].finditer(seq_upper)])
             if any(s in seq_upper for s in cp['rev_rc_seeds']):
+                if cp['rev_rc_regex'] is None:
+                    cp['rev_rc_regex'] = iupac_to_regex(cp['rev_rc_seq'], cp['max_mismatches'])
                 rev_pos.extend([(m.start(), m.end()) for m in cp['rev_rc_regex'].finditer(seq_upper)])
 
             has_fwd = len(fwd_pos) > 0
@@ -7137,6 +7274,8 @@ FLAG-ERKLÄRUNGEN:
   --discover-unknown     De-novo Assembly & lokaler BLASTn unzugeordneter Reads (Standard: an)
   --no-discover-unknown  De-novo Erkennung deaktivieren
   --tier <0,1,2,all>     Filtert Assays nach klinischen Tiers (0=Universal, 1=Vektoren/Borreliose)
+  --filter-genus <Name>  Lädt/sucht NUR Primer eines Genus (z.B. 'Babesia' oder 'Babesia,Borrelia')
+                         Ideal für schnelle Suchen in all_primers_db_uniq.csv (-p all_primers_db_uniq.csv)
   -i, --fastq <Dateien>  Eingabedatei(en) oder Wildcards (*.fastq.gz)
   -t, --threads <N>      Anzahl CPU-Threads (z.B. 24 oder 28)
   -p, --primers <Pfad>   Pfad zur Primer-Datenbank CSV
@@ -7168,6 +7307,8 @@ FLAG-ERKLÄRUNGEN:
                         help="Führt die systematische Lückenanalyse und Kuration für Tier 1 & Tier 2 durch: Lädt fehlende RefSeq-Komplettgenome, validiert Primer via /mnt/blast_db/nt und generiert die erweiterte 8-Spalten-Datenbank.")
     parser.add_argument("--tier", "--tiers", default=None,
                         help="Filtert die Suche nach Tier-Klassifikation: '0', '1', '2', '0,1,2' oder 'all' (Standard: alle)")
+    parser.add_argument("--filter-genus", "--genus-filter", "--only-genus", default=None,
+                        help="Lädt und durchsucht NUR Primer für den angegebenen Genus (z.B. 'Babesia' oder 'Babesia,Borrelia'). Spart beim Einlesen großer Datenbanken wie all_primers_db_uniq.csv massiv Zeit & RAM.")
     parser.add_argument("--discover-unknown", "--dark-matter", action="store_true", default=True,
                         help="Aktiviert das automatische De-novo-Assembly und den lokalen BLASTn-Abgleich unzugeordneter Reads zur Entdeckung unbekannter/unerwarteter Erreger (Standard: aktiv)")
     parser.add_argument("--no-discover-unknown", dest="discover_unknown", action="store_false",
@@ -7314,9 +7455,18 @@ FLAG-ERKLÄRUNGEN:
     else:
         target_threads = max(1, args.threads)
 
-    # Load primer database once for all files
-    all_primers = load_primers_from_csv(args.primers)
-    print(f"[+] Total geladene Primer aus Datenbank: {len(all_primers)}")
+    # Load primer database once for all files (mit optionalem Streaming-Genus-Filter)
+    genus_filter_val = getattr(args, 'filter_genus', None)
+    t_load0 = time.time()
+    all_primers = load_primers_from_csv(args.primers, genus_filter=genus_filter_val)
+    load_elapsed = time.time() - t_load0
+    if genus_filter_val:
+        print(f"[+] Geladene Primer für Genus-Filter '{genus_filter_val}' aus '{args.primers}': {len(all_primers):,} ({load_elapsed:.2f}s)")
+        if not all_primers:
+            print(f"[!] FEHLER: Keine Primer für Genus '{genus_filter_val}' gefunden. Suche abgebrochen.")
+            sys.exit(1)
+    else:
+        print(f"[+] Total geladene Primer aus Datenbank: {len(all_primers)} ({load_elapsed:.2f}s)")
 
     # Optionale Filterung nach Tier 1 / Tier 2 / Tier 3
     if getattr(args, 'tier', None):
@@ -7387,9 +7537,11 @@ FLAG-ERKLÄRUNGEN:
         if args.cdhit:
             input_file, cdhit_stats = run_cdhit_est(current_fastq, identity=args.cdhit_identity, cdhit_exec=args.cdhit_exec)
 
+        filter_suffix = f" | Genus-Filter: {genus_filter_val}" if genus_filter_val else ""
+
         # 1. Modus: Nur Genus
         if args.genus:
-            mode_str = "Nur Genus (-g)"
+            mode_str = "Nur Genus (-g)" + filter_suffix
             print(f"\n[*] MODUS: Nur Genus (-g) aktiviert. Durchsuche {len(genus_primers)} Genus-Primer...")
             results = run_primer_search(input_file, genus_primers, args.output_dir, 
                                         max_mismatches=args.max_mismatches, max_reads=args.max_reads,
@@ -7398,7 +7550,7 @@ FLAG-ERKLÄRUNGEN:
 
         # 2. Modus: Zweistufig hierarchisch (Genus -> Spezies)
         elif args.genus_species:
-            mode_str = "Hierarchisch: Genus -> Spezies (-gs)"
+            mode_str = "Hierarchisch: Genus -> Spezies (-gs)" + filter_suffix
             print(f"\n[*] MODUS: Hierarchisch (-gs) aktiviert.")
             print(f"[*] --- STUFE 1: Screening auf {len(genus_primers)} Genus-Primern ---")
             stage1_results = run_primer_search(input_file, genus_primers, args.output_dir, 
@@ -7451,8 +7603,8 @@ FLAG-ERKLÄRUNGEN:
 
         # 3. Modus: Alle Primer (Standard / -a)
         else:
-            mode_str = "Alle Primer (-a)"
-            print(f"\n[*] MODUS: Alle Primer (-a) aktiviert. Durchsuche alle {len(all_primers)} Primer...")
+            mode_str = "Alle Primer (-a)" + filter_suffix
+            print(f"\n[*] MODUS: Alle Primer (-a) aktiviert. Durchsuche alle {len(all_primers):,} Primer...")
             results = run_primer_search(input_file, all_primers, args.output_dir, 
                                         max_mismatches=args.max_mismatches, max_reads=args.max_reads,
                                         stage_label="Vollständige Suche", threads=target_threads)
